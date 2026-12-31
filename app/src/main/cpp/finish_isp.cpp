@@ -13,7 +13,7 @@ namespace r17isp {
 namespace {
 
 constexpr int32_t kStripRows = 64;
-constexpr int32_t kHaloRows = 10; // Enough for 5x5 demosaic + 5x5 bilateral + 3x3 DoG sharpen.
+constexpr int32_t kHaloRows = 12; // Covers 5x5 demosaic + bilateral + radius-4 clarity blur cleanly.
 
 inline int32_t mirrorIdx(int32_t idx, int32_t size) {
     if (size <= 1) return 0;
@@ -36,13 +36,6 @@ inline float linearToSrgb(float v) {
     return 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
 }
 
-inline float srgbToLinear(float v) {
-    v = clamp01(v);
-    if (v <= 0.04045f) return v / 12.92f;
-    return std::pow((v + 0.055f) / 1.055f, 2.4f);
-}
-
-// Normalizes a raw pixel (x, y) to [0, 1+] using per-site black/white level and WB gains.
 inline float normWhiteBalancedPixel(const uint16_t* bayer,
                                     int32_t w, int32_t h,
                                     int32_t x, int32_t y,
@@ -52,13 +45,13 @@ inline float normWhiteBalancedPixel(const uint16_t* bayer,
     const int32_t mx = mirrorIdx(x, w);
     const int32_t my = mirrorIdx(y, h);
     const int siteIdx = ((my & 1) << 1) | (mx & 1);
-    const int colorIdx = bayerColorIndex(meta.cfa, mx, my); // 0=R, 1=G0, 2=G1, 3=B
+    const int colorIdx = bayerColorIndex(meta.cfa, mx, my);
     const float raw = static_cast<float>(bayer[static_cast<size_t>(my) * w + mx]);
     const float norm = std::max(0.f, (raw - meta.blackLevel[siteIdx]) * invRange[siteIdx]);
     return norm * wbEffective[colorIdx];
 }
 
-// Malvar-He-Cutler 5x5 linear demosaic for any CFA pattern (safe mirrored borders!).
+// Malvar-He-Cutler 5x5 linear demosaic for any CFA pattern (safe mirrored borders).
 inline void demosaicPixel(const uint16_t* bayer,
                           int32_t w, int32_t h,
                           int32_t x, int32_t y,
@@ -66,46 +59,30 @@ inline void demosaicPixel(const uint16_t* bayer,
                           const float wbEffective[4],
                           const float invRange[4],
                           float& outR, float& outG, float& outB) {
-    // Helper reads 5x5 neighborhood around (x, y) cleanly.
     auto p = [&](int32_t dx, int32_t dy) -> float {
         return normWhiteBalancedPixel(bayer, w, h, x + dx, y + dy, meta, wbEffective, invRange);
     };
 
-    const int colorIdx = bayerColorIndex(meta.cfa, x, y); // 0=R, 1=G0(R-row), 2=G1(B-row), 3=B
+    const int colorIdx = bayerColorIndex(meta.cfa, x, y);
     const float c = p(0, 0);
-
-    // Pre-fetch common 5x5 taps used by Malvar-He-Cutler filters.
     const float n1 = p(0, -1), s1 = p(0, 1), l1 = p(-1, 0), r1 = p(1, 0);
     const float n2 = p(0, -2), s2 = p(0, 2), l2 = p(-2, 0), r2 = p(2, 0);
     const float nw = p(-1, -1), ne = p(1, -1), sw = p(-1, 1), se = p(1, 1);
 
-    // f0: G at R or B location (/8)
     const float f0 = (4.f * c + 2.f * (n1 + s1 + l1 + r1) - (n2 + s2 + l2 + r2)) * 0.125f;
-    // f1: R at G in R-row (or B at G in B-row) (/16)
     const float f1 = (10.f * c + 8.f * (l1 + r1) - 2.f * (nw + ne + sw + se + l2 + r2) + (n2 + s2)) * 0.0625f;
-    // f2: R at G in B-row (or B at G in R-row) (/16)
     const float f2 = (10.f * c + 8.f * (n1 + s1) - 2.f * (nw + ne + sw + se + n2 + s2) + (l2 + r2)) * 0.0625f;
-    // f3: R at B (or B at R) (/16)
     const float f3 = (12.f * c + 4.f * (nw + ne + sw + se) - 3.f * (n2 + s2 + l2 + r2)) * 0.0625f;
 
-    if (colorIdx == 0) { // R site
-        outR = c;
-        outG = f0;
-        outB = f3;
-    } else if (colorIdx == 1) { // G in R row, B col
-        outR = f1;
-        outG = c;
-        outB = f2;
-    } else if (colorIdx == 2) { // G in B row, R col
-        outR = f2;
-        outG = c;
-        outB = f1;
-    } else { // B site
-        outR = f3;
-        outG = f0;
-        outB = c;
+    if (colorIdx == 0) {
+        outR = c; outG = f0; outB = f3;
+    } else if (colorIdx == 1) {
+        outR = f1; outG = c; outB = f2;
+    } else if (colorIdx == 2) {
+        outR = f2; outG = c; outB = f1;
+    } else {
+        outR = f3; outG = f0; outB = c;
     }
-
     outR = std::max(0.f, outR);
     outG = std::max(0.f, outG);
     outB = std::max(0.f, outB);
@@ -123,7 +100,6 @@ inline void yuvToRgb(float y, float u, float v, float& r, float& g, float& b) {
     b = y + 1.7720f * u;
 }
 
-// Separable Gaussian blur on a 1-channel float grid (small 8x-downsampled tone map).
 void gaussianBlurGrid(const std::vector<float>& src, int32_t gw, int32_t gh,
                       std::vector<float>& tmp, std::vector<float>& dst) {
     static constexpr float k[5] = {0.06136f, 0.24477f, 0.38774f, 0.24477f, 0.06136f};
@@ -153,34 +129,42 @@ void gaussianBlurGrid(const std::vector<float>& src, int32_t gw, int32_t gh,
     }
 }
 
+struct ToneStats {
+    int32_t gw = 0;
+    int32_t gh = 0;
+    float blackAnchor = 0.f; // Linear haze floor removed softly across frame
+    float whiteScale = 1.f;
+    std::vector<float> gainMap;
+};
+
 /**
- * Builds an 8x-downsampled local exposure-fusion gain map inspired by HDR+ Mertens fusion.
- * Operates on a tiny ~512x384 grid (< 2 MiB!) so full-frame finishing runs in strips with
- * ZERO strip seams and strong shadow-lift / highlight-recovery on backlit scenes.
+ * Builds an 8x-downsampled tone-mapping gain map + percentile black-point anchor.
+ * Fixes v0.1's washed-out milky shadows by:
+ *  - targeting natural middle gray (~0.125-0.130 linear instead of 0.20)
+ *  - anchoring the 0.6th percentile softly to deep black (eliminating stray flare/haze)
+ *  - applying gentle dodge-and-burn shadow lift (0.18-0.22 instead of 2.8x!)
  */
-void buildLocalGainMap(const uint16_t* bayer,
-                       const FrameMetadata& meta,
-                       const float wbEffective[4],
-                       const float invRange[4],
-                       const ProfileParams& params,
-                       int32_t& outGw, int32_t& outGh,
-                       std::vector<float>& outGainMap) {
-    outGw = std::max(8, (meta.width + 7) / 8);
-    outGh = std::max(8, (meta.height + 7) / 8);
-    const size_t n = static_cast<size_t>(outGw) * outGh;
+ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
+                                   const FrameMetadata& meta,
+                                   const float wbEffective[4],
+                                   const float invRange[4],
+                                   const ProfileParams& params) {
+    ToneStats ts;
+    ts.gw = std::max(8, (meta.width + 7) / 8);
+    ts.gh = std::max(8, (meta.height + 7) / 8);
+    const size_t n = static_cast<size_t>(ts.gw) * ts.gh;
 
     std::vector<float> luma(n);
     std::vector<float> logLuma(n);
-    double sumLuma = 0.0;
+    std::vector<float> sortedLuma;
+    sortedLuma.reserve(n);
     double sumLogLuma = 0.0;
 
-    for (int32_t gy = 0; gy < outGh; ++gy) {
+    for (int32_t gy = 0; gy < ts.gh; ++gy) {
         const int32_t sy = std::min(meta.height - 2, gy * 8) & ~1;
-        for (int32_t gx = 0; gx < outGw; ++gx) {
+        for (int32_t gx = 0; gx < ts.gw; ++gx) {
             const int32_t sx = std::min(meta.width - 2, gx * 8) & ~1;
-            // Average 2x2 Bayer quad for clean color-invariant linear luma estimate.
-            float r = 0.f, g = 0.f, b = 0.f;
-            float gSum = 0.f;
+            float r = 0.f, gSum = 0.f, b = 0.f;
             int gCnt = 0;
             for (int32_t dy = 0; dy < 2; ++dy) {
                 for (int32_t dx = 0; dx < 2; ++dx) {
@@ -193,58 +177,69 @@ void buildLocalGainMap(const uint16_t* bayer,
                     else { gSum += v; ++gCnt; }
                 }
             }
-            g = (gCnt > 0) ? gSum / static_cast<float>(gCnt) : 0.f;
-            // Apply CCM row sum approximation for perceptual luminance.
+            const float g = (gCnt > 0) ? gSum / static_cast<float>(gCnt) : 0.f;
             const float linR = std::max(0.f, meta.ccm[0] * r + meta.ccm[1] * g + meta.ccm[2] * b);
             const float linG = std::max(0.f, meta.ccm[3] * r + meta.ccm[4] * g + meta.ccm[5] * b);
             const float linB = std::max(0.f, meta.ccm[6] * r + meta.ccm[7] * g + meta.ccm[8] * b);
             const float Y = std::max(1e-5f, 0.2126f * linR + 0.7152f * linG + 0.0722f * linB);
 
-            const size_t idx = static_cast<size_t>(gy) * outGw + gx;
+            const size_t idx = static_cast<size_t>(gy) * ts.gw + gx;
             luma[idx] = Y;
+            sortedLuma.push_back(Y);
             const float ll = std::log2(Y + 1e-4f);
             logLuma[idx] = ll;
-            sumLuma += Y;
             sumLogLuma += ll;
         }
     }
 
-    const float meanLuma = static_cast<float>(sumLuma / static_cast<double>(n));
-    const float geomMean = std::pow(2.f, static_cast<float>(sumLogLuma / static_cast<double>(n)));
+    std::sort(sortedLuma.begin(), sortedLuma.end());
+    const float pBlack = sortedLuma[static_cast<size_t>(params.blackPercentile * (n - 1))];
+    const float pWhite = sortedLuma[static_cast<size_t>(0.992f * (n - 1))];
 
-    // Compute adaptive exposure boost so underexposed HDR+ bursts land at natural midtones.
-    const float targetMid = 0.20f;
-    const float autoExposure = std::clamp(targetMid / std::max(0.025f, geomMean), 0.75f, 4.2f);
-    const float baseGain = params.gain * (0.45f + 0.55f * autoExposure);
-    (void)meanLuma;
-
-    // 2-pass smoothed local luminance for halo-free shadow lift & highlight protection.
-    std::vector<float> tmp, baseLog, baseLog2;
-    gaussianBlurGrid(logLuma, outGw, outGh, tmp, baseLog);
-    gaussianBlurGrid(baseLog, outGw, outGh, tmp, baseLog2);
-
-    outGainMap.resize(n);
-    const float compFactor = std::clamp(params.compression, 1.5f, 5.0f);
-    const float shadowPower = 0.20f + 0.09f * (compFactor - 2.0f); // Higher comp = more shadow lift.
-
-    for (size_t i = 0; i < n; ++i) {
-        const float localY = std::max(1e-4f, std::pow(2.f, baseLog2[i]));
-        // Shadow lift curve based on local exposure level (dodge-and-burn).
-        float expY = localY * baseGain;
-        // Soft highlight protection when local region is bright.
-        const float hiComp = 1.f / (1.f + std::max(0.f, expY - params.highlightKnee) * (0.85f * compFactor / 3.0f));
-        // Exposure-fusion-like weight favouring shadow lift without blowing midtones.
-        const float lift = std::pow(std::clamp(expY, 1e-4f, 1.f), -shadowPower * 0.45f);
-        float gain = baseGain * hiComp * std::clamp(lift, 0.85f, 2.8f);
-
-        // Keep dark noise floor controlled so deep shadows don't turn milky gray.
-        const float noiseFade = clamp01((localY - 0.002f) / 0.025f);
-        gain = 1.0f + (gain - 1.0f) * (0.55f + 0.45f * noiseFade);
-        outGainMap[i] = std::clamp(gain, 0.55f, 6.0f);
+    // Guard synthetic flat test images: only subtract black haze when real scene contrast exists.
+    if (pWhite - pBlack > 0.12f) {
+        // Remove up to 65% of excess shadow floor so blacks feel rich without crushing real detail.
+        const float excess = std::max(0.f, pBlack - params.blackFloorTarget);
+        ts.blackAnchor = std::min(excess * 0.70f, 0.055f);
+        ts.whiteScale = 1.f / std::max(0.5f, 1.f - ts.blackAnchor);
+    } else {
+        ts.blackAnchor = 0.f;
+        ts.whiteScale = 1.f;
     }
 
-    // Final smooth pass guarantees zero banding or local halos.
-    gaussianBlurGrid(outGainMap, outGw, outGh, tmp, outGainMap);
+    const float geomMean = std::max(0.015f, std::pow(2.f, static_cast<float>(sumLogLuma / static_cast<double>(n))) - ts.blackAnchor);
+
+    // Conservative natural exposure lift (prevents over-brightening dark indoor rooms).
+    const float autoExposure = std::clamp(params.targetMidLuma / geomMean, 0.70f, 2.8f);
+    // Keep highlights from blowing out when lifting shadows.
+    const float safeWhiteMax = std::max(0.05f, (pWhite - ts.blackAnchor) * ts.whiteScale);
+    const float highlightCap = (safeWhiteMax > 0.2f) ? std::max(0.85f, 1.25f / safeWhiteMax) : 2.8f;
+    const float baseGain = std::min(autoExposure, highlightCap);
+
+    // Smooth local luminance grid for subtle halo-free dodge-and-burn.
+    std::vector<float> tmp, baseLog, baseLog2;
+    gaussianBlurGrid(logLuma, ts.gw, ts.gh, tmp, baseLog);
+    gaussianBlurGrid(baseLog, ts.gw, ts.gh, tmp, baseLog2);
+
+    ts.gainMap.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float localY = std::max(1e-4f, (std::pow(2.f, baseLog2[i]) - ts.blackAnchor) * ts.whiteScale);
+        const float expY = localY * baseGain;
+
+        // Gentle shadow lift ONLY in mid-shadows (never turns dark wood/black shadows gray!).
+        const float shadowMask = clamp01((0.28f - expY) / 0.24f) * clamp01((localY - 0.012f) / 0.035f);
+        const float lift = 1.f + params.shadowLiftStrength * shadowMask;
+
+        // Gentle highlight compression only above knee.
+        const float hiComp = (expY > params.highlightKnee)
+            ? (1.f / (1.f + (expY - params.highlightKnee) * 0.55f))
+            : 1.f;
+
+        ts.gainMap[i] = std::clamp(baseGain * lift * hiComp, 0.55f, 4.2f);
+    }
+
+    gaussianBlurGrid(ts.gainMap, ts.gw, ts.gh, tmp, ts.gainMap);
+    return ts;
 }
 
 inline float sampleBilinear(const std::vector<float>& grid, int32_t gw, int32_t gh, float fx, float fy) {
@@ -269,15 +264,14 @@ inline float applyHighlightShoulder(float v, float knee) {
     if (v <= knee) return std::max(0.f, v);
     const float over = v - knee;
     const float span = std::max(0.05f, 1.f - knee);
-    // Smooth asymptotic roll-off mimicking film / iPhone highlight shoulder.
-    return knee + span * (over / (over + span));
+    return knee + span * (over / (over + span * 1.15f));
 }
 
-inline float applyProfileContrastCurve(float srgbVal, float strength, float blackPoint) {
-    float v = clamp01((srgbVal - blackPoint) / std::max(0.5f, 1.f - blackPoint));
-    // Smooth S-curve around 0.5 using blended cubic Hermite.
+inline float applyRichContrastCurve(float srgbVal, float strength) {
+    const float v = clamp01(srgbVal);
+    // Cubic Hermite S-curve centered slightly below mid-gray (0.48) for punchy rich blacks.
     const float s = v * v * (3.f - 2.f * v);
-    const float blend = std::clamp((strength - 1.0f) * 1.15f, 0.f, 0.65f);
+    const float blend = std::clamp((strength - 1.0f) * 1.25f, 0.f, 0.72f);
     return clamp01(v + (s - v) * blend);
 }
 
@@ -306,7 +300,6 @@ bool runFinishIsp(const uint16_t* mergedBayer,
         invRange[i] = 1.f / std::max(1.f, meta.whiteLevel - meta.blackLevel[i]);
     }
 
-    // Combine camera AWB gains with profile WB bias (neutral-cool Pixel vs warm iPhone).
     const float wbEffective[4] = {
         meta.wbGains[0] * params.wbBiasR,
         meta.wbGains[1] * params.wbBiasG,
@@ -314,14 +307,9 @@ bool runFinishIsp(const uint16_t* mergedBayer,
         meta.wbGains[3] * params.wbBiasB,
     };
 
-    // 1. Build 8x-downsampled local exposure/tone-mapping gain map (< 2 MiB!).
-    int32_t gw = 0, gh = 0;
-    std::vector<float> gainMap;
-    buildLocalGainMap(mergedBayer, meta, wbEffective, invRange, params, gw, gh, gainMap);
+    const ToneStats ts = buildToneStatsAndGainMap(mergedBayer, meta, wbEffective, invRange, params);
 
     const int32_t maxBufH = kStripRows + 2 * kHaloRows;
-
-    // Optional Ultra HDR gain map tracking (in log2 space).
     const bool wantGainmap = (outGainmapOrNull != nullptr && gainmapWidth > 0 && gainmapHeight > 0);
     std::vector<float> gmLog2;
     if (wantGainmap) {
@@ -329,165 +317,22 @@ bool runFinishIsp(const uint16_t* mergedBayer,
     }
 
     const float invSigma2 = 1.f / (2.f * params.chromaDenoiseSigma * params.chromaDenoiseSigma);
-    const float scaleGx = static_cast<float>(gw - 1) / static_cast<float>(std::max(1, w - 1));
-    const float scaleGy = static_cast<float>(gh - 1) / static_cast<float>(std::max(1, h - 1));
+    const float scaleGx = static_cast<float>(ts.gw - 1) / static_cast<float>(std::max(1, w - 1));
+    const float scaleGy = static_cast<float>(ts.gh - 1) / static_cast<float>(std::max(1, h - 1));
 
     const int32_t totalStrips = (h + kStripRows - 1) / kStripRows;
     const int32_t numThreads = std::min(workerThreadCount(), std::max(1, totalStrips));
 
-    // 2. Process image in overlapping horizontal strips across worker pool.
-    // Note: kStripRows (64) is a multiple of 4, so both outRgb and gmLog2 rows are strictly disjoint.
     auto processStrips = [&](int32_t threadId) {
-        // Per-thread strip workspace (~3.9 MiB per thread at 4096w -> ~15.6 MiB total across 4 threads).
         std::vector<float> yuvStrip(static_cast<size_t>(w) * maxBufH * 3);
         std::vector<float> yuvTmp(static_cast<size_t>(w) * maxBufH * 3);
         std::vector<float> lumaStrip(static_cast<size_t>(w) * maxBufH);
         std::vector<float> smallBlur(static_cast<size_t>(w) * maxBufH);
         std::vector<float> largeBlur(static_cast<size_t>(w) * maxBufH);
+        std::vector<float> scratch(static_cast<size_t>(w) * maxBufH);
 
-        for (int32_t stripIdx = threadId; stripIdx < totalStrips; stripIdx += numThreads) {
-            const int32_t stripY0 = stripIdx * kStripRows;
-            const int32_t stripY1 = std::min(h, stripY0 + kStripRows);
-            const int32_t bufY0 = stripY0 - kHaloRows;
-            const int32_t bufH = (stripY1 - stripY0) + 2 * kHaloRows;
-
-        // 2a. Demosaic + CCM + Local Tone Map -> YUV strip (linear-ish domain).
-        for (int32_t ly = 0; ly < bufH; ++ly) {
-            const int32_t gy = mirrorIdx(bufY0 + ly, h);
-            float* rowYuv = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
-            const float fgy = static_cast<float>(gy) * scaleGy;
-
-            for (int32_t x = 0; x < w; ++x) {
-                float rCam = 0.f, gCam = 0.f, bCam = 0.f;
-                demosaicPixel(mergedBayer, w, h, x, gy, meta, wbEffective, invRange, rCam, gCam, bCam);
-
-                // Camera-to-linear-sRGB CCM.
-                const float rLin = std::max(0.f, meta.ccm[0] * rCam + meta.ccm[1] * gCam + meta.ccm[2] * bCam);
-                const float gLin = std::max(0.f, meta.ccm[3] * rCam + meta.ccm[4] * gCam + meta.ccm[5] * bCam);
-                const float bLin = std::max(0.f, meta.ccm[6] * rCam + meta.ccm[7] * gCam + meta.ccm[8] * bCam);
-
-                // Sample smooth local tone-mapping gain.
-                const float localGain = sampleBilinear(gainMap, gw, gh, static_cast<float>(x) * scaleGx, fgy);
-                const float rHdr = rLin * localGain;
-                const float gHdr = gLin * localGain;
-                const float bHdr = bLin * localGain;
-
-                // Soft highlight shoulder roll-off in linear RGB (preserves hue better than clipping).
-                const float maxCh = std::max({rHdr, gHdr, bHdr});
-                float scale = 1.f;
-                if (maxCh > params.highlightKnee) {
-                    const float rolled = applyHighlightShoulder(maxCh, params.highlightKnee);
-                    scale = rolled / maxCh;
-                }
-                const float rSdr = rHdr * scale;
-                const float gSdr = gHdr * scale;
-                const float bSdr = bHdr * scale;
-
-                float yVal = 0.f, uVal = 0.f, vVal = 0.f;
-                rgbToYuv(rSdr, gSdr, bSdr, yVal, uVal, vVal);
-
-                rowYuv[x * 3 + 0] = yVal;
-                rowYuv[x * 3 + 1] = uVal;
-                rowYuv[x * 3 + 2] = vVal;
-
-                // Sample HDR/SDR ratio for Ultra HDR gain map (at 4x downsampled grid).
-                if (wantGainmap && ly >= kHaloRows && ly < bufH - kHaloRows) {
-                    if ((gy % 4 == 0) && (x % 4 == 0)) {
-                        const int32_t gmx = std::min(gainmapWidth - 1, x / 4);
-                        const int32_t gmy = std::min(gainmapHeight - 1, gy / 4);
-                        const float hdrY = std::max(1e-4f, 0.2126f * rHdr + 0.7152f * gHdr + 0.0722f * bHdr);
-                        const float sdrY = std::max(1e-4f, 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr);
-                        const float ratio = std::clamp(hdrY / sdrY, 1.f, 4.f);
-                        gmLog2[static_cast<size_t>(gmy) * gainmapWidth + gmx] = std::log2(ratio);
-                    }
-                }
-            }
-        }
-
-        // 2b. Edge-preserving YUV chroma bilateral denoise (ACTUALLY WIRED IN, unlike upstream hdr-plus!).
-        for (int pass = 0; pass < params.chromaDenoisePasses; ++pass) {
-            const float* src = yuvStrip.data();
-            float* dst = yuvTmp.data();
-            std::memcpy(dst, src, static_cast<size_t>(w) * bufH * 3 * sizeof(float));
-
-            const int32_t radius = (pass == 0) ? 2 : 3;
-            for (int32_t ly = radius; ly < bufH - radius; ++ly) {
-                const float* rowC = src + static_cast<size_t>(ly) * w * 3;
-                float* outC = dst + static_cast<size_t>(ly) * w * 3;
-                for (int32_t x = 0; x < w; ++x) {
-                    const float cy = rowC[x * 3 + 0];
-                    const float cu = rowC[x * 3 + 1];
-                    const float cv = rowC[x * 3 + 2];
-
-                    float wSum = 1.f;
-                    float uSum = cu;
-                    float vSum = cv;
-                    for (int32_t dy = -radius; dy <= radius; dy += (pass == 0 ? 1 : 2)) {
-                        const float* rowN = src + static_cast<size_t>(ly + dy) * w * 3;
-                        for (int32_t dx = -radius; dx <= radius; dx += (pass == 0 ? 1 : 2)) {
-                            if (dx == 0 && dy == 0) continue;
-                            const int32_t nx = std::clamp(x + dx, 0, w - 1);
-                            const float ny = rowN[nx * 3 + 0];
-                            const float nu = rowN[nx * 3 + 1];
-                            const float nv = rowN[nx * 3 + 2];
-                            const float dY = ny - cy;
-                            const float dC = (nu - cu) * (nu - cu) + (nv - cv) * (nv - cv);
-                            const float wt = std::exp(-(dY * dY + 2.5f * dC) * invSigma2);
-                            wSum += wt;
-                            uSum += nu * wt;
-                            vSum += nv * wt;
-                        }
-                    }
-                    outC[x * 3 + 1] = uSum / wSum;
-                    outC[x * 3 + 2] = vSum / wSum;
-                }
-            }
-            yuvStrip.swap(yuvTmp);
-        }
-
-        // 2c. Convert linear YUV -> sRGB + Profile Saturation / Contrast / Warm Skin Boost.
-        for (int32_t ly = 0; ly < bufH; ++ly) {
-            float* row = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
-            float* outLuma = lumaStrip.data() + static_cast<size_t>(ly) * w;
-            for (int32_t x = 0; x < w; ++x) {
-                float r = 0.f, g = 0.f, b = 0.f;
-                yuvToRgb(row[x * 3 + 0], row[x * 3 + 1], row[x * 3 + 2], r, g, b);
-
-                // Apply sRGB gamma transfer curve.
-                r = linearToSrgb(r);
-                g = linearToSrgb(g);
-                b = linearToSrgb(b);
-
-                // Apply global S-curve contrast per profile.
-                r = applyProfileContrastCurve(r, params.contrastStrength, params.blackPoint);
-                g = applyProfileContrastCurve(g, params.contrastStrength, params.blackPoint);
-                b = applyProfileContrastCurve(b, params.contrastStrength, params.blackPoint);
-
-                // Convert to perceptual YUV for saturation, skin warmth, and luma sharpening.
-                float yS = 0.f, uS = 0.f, vS = 0.f;
-                rgbToYuv(r, g, b, yS, uS, vS);
-
-                // Subtle saturation boost.
-                uS *= params.saturation;
-                vS *= params.saturation;
-
-                // iPhone-style gentle skin-tone warmth (targets V > 0, U < 0 quadrant lightly).
-                if (params.warmSkinBoost > 0.f && vS > 0.01f && uS < 0.02f) {
-                    const float skinMask = clamp01(1.f - std::abs(yS - 0.58f) * 2.2f);
-                    vS += params.warmSkinBoost * skinMask * 0.45f;
-                    uS -= params.warmSkinBoost * skinMask * 0.25f;
-                }
-
-                row[x * 3 + 0] = yS;
-                row[x * 3 + 1] = uS;
-                row[x * 3 + 2] = vS;
-                outLuma[x] = yS;
-            }
-        }
-
-        // 2d. Y-channel Difference-of-Gaussians (DoG) unsharp mask (ACTUALLY WIRED IN!).
-        // Separable 3-tap box approximation twice (small blur) and four times (large blur).
-        auto boxBlurH = [&](const float* src, float* dst, int32_t r) {
+        auto boxBlurH = [&](const float* src, float* dst, int32_t r, int32_t bufH) {
+            const float inv = 1.f / static_cast<float>(2 * r + 1);
             for (int32_t ly = 0; ly < bufH; ++ly) {
                 const float* sr = src + static_cast<size_t>(ly) * w;
                 float* dr = dst + static_cast<size_t>(ly) * w;
@@ -496,11 +341,12 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     for (int32_t dx = -r; dx <= r; ++dx) {
                         acc += sr[std::clamp(x + dx, 0, w - 1)];
                     }
-                    dr[x] = acc / static_cast<float>(2 * r + 1);
+                    dr[x] = acc * inv;
                 }
             }
         };
-        auto boxBlurV = [&](const float* src, float* dst, int32_t r) {
+        auto boxBlurV = [&](const float* src, float* dst, int32_t r, int32_t bufH) {
+            const float inv = 1.f / static_cast<float>(2 * r + 1);
             for (int32_t ly = 0; ly < bufH; ++ly) {
                 float* dr = dst + static_cast<size_t>(ly) * w;
                 for (int32_t x = 0; x < w; ++x) {
@@ -508,40 +354,173 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     for (int32_t dy = -r; dy <= r; ++dy) {
                         acc += src[static_cast<size_t>(std::clamp(ly + dy, 0, bufH - 1)) * w + x];
                     }
-                    dr[x] = acc / static_cast<float>(2 * r + 1);
+                    dr[x] = acc * inv;
                 }
             }
         };
 
-        // Small blur (radius 1) into smallBlur using largeBlur as scratch.
-        boxBlurH(lumaStrip.data(), largeBlur.data(), 1);
-        boxBlurV(largeBlur.data(), smallBlur.data(), 1);
-        // Large blur (radius 2 on smallBlur) into largeBlur using lumaStrip as scratch? Keep lumaStrip intact!
-        // Compute unsharp mask directly: orig + strength * clamp(orig - smallBlur)
-        const float sharpStr = params.sharpenStrength;
-        const float haloClamp = params.sharpenHaloClamp;
+        for (int32_t stripIdx = threadId; stripIdx < totalStrips; stripIdx += numThreads) {
+            const int32_t stripY0 = stripIdx * kStripRows;
+            const int32_t stripY1 = std::min(h, stripY0 + kStripRows);
+            const int32_t bufY0 = stripY0 - kHaloRows;
+            const int32_t bufH = (stripY1 - stripY0) + 2 * kHaloRows;
 
-        // 2e. Write interior rows to final interleaved 8-bit RGB buffer.
-        for (int32_t y = stripY0; y < stripY1; ++y) {
-            const int32_t ly = (y - stripY0) + kHaloRows;
-            const float* row = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
-            const float* origY = lumaStrip.data() + static_cast<size_t>(ly) * w;
-            const float* blurY = smallBlur.data() + static_cast<size_t>(ly) * w;
-            uint8_t* out = outRgbInterleaved + static_cast<size_t>(y) * w * 3;
+            // 1. Demosaic -> CCM -> Black-point anchor -> Local Tone Map -> sRGB -> Contrast -> Perceptual YUV.
+            for (int32_t ly = 0; ly < bufH; ++ly) {
+                const int32_t gy = mirrorIdx(bufY0 + ly, h);
+                float* rowYuv = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
+                const float fgy = static_cast<float>(gy) * scaleGy;
 
-            for (int32_t x = 0; x < w; ++x) {
-                const float detail = std::clamp(origY[x] - blurY[x], -haloClamp, haloClamp);
-                // Suppress sharpening slightly in deep shadows to avoid boosting residual grain.
-                const float shadowGate = clamp01((origY[x] - 0.04f) / 0.14f);
-                const float ySharp = clamp01(origY[x] + detail * sharpStr * (0.35f + 0.65f * shadowGate));
+                for (int32_t x = 0; x < w; ++x) {
+                    float rCam = 0.f, gCam = 0.f, bCam = 0.f;
+                    demosaicPixel(mergedBayer, w, h, x, gy, meta, wbEffective, invRange, rCam, gCam, bCam);
 
-                float r = 0.f, g = 0.f, b = 0.f;
-                yuvToRgb(ySharp, row[x * 3 + 1], row[x * 3 + 2], r, g, b);
-                out[x * 3 + 0] = static_cast<uint8_t>(std::lround(clamp01(r) * 255.f));
-                out[x * 3 + 1] = static_cast<uint8_t>(std::lround(clamp01(g) * 255.f));
-                out[x * 3 + 2] = static_cast<uint8_t>(std::lround(clamp01(b) * 255.f));
+                    // Camera -> Linear sRGB CCM + soft haze floor removal.
+                    const float rLin = std::max(0.f, (meta.ccm[0] * rCam + meta.ccm[1] * gCam + meta.ccm[2] * bCam - ts.blackAnchor) * ts.whiteScale);
+                    const float gLin = std::max(0.f, (meta.ccm[3] * rCam + meta.ccm[4] * gCam + meta.ccm[5] * bCam - ts.blackAnchor) * ts.whiteScale);
+                    const float bLin = std::max(0.f, (meta.ccm[6] * rCam + meta.ccm[7] * gCam + meta.ccm[8] * bCam - ts.blackAnchor) * ts.whiteScale);
+
+                    // Apply smooth local tone-mapping gain.
+                    const float localGain = sampleBilinear(ts.gainMap, ts.gw, ts.gh, static_cast<float>(x) * scaleGx, fgy);
+                    const float rHdr = rLin * localGain;
+                    const float gHdr = gLin * localGain;
+                    const float bHdr = bLin * localGain;
+
+                    // Soft highlight shoulder only above 0.78-0.82 linear (preserves crisp bright whites).
+                    const float maxCh = std::max({rHdr, gHdr, bHdr});
+                    float scale = 1.f;
+                    if (maxCh > params.highlightKnee) {
+                        scale = applyHighlightShoulder(maxCh, params.highlightKnee) / maxCh;
+                    }
+                    const float rSdr = rHdr * scale;
+                    const float gSdr = gHdr * scale;
+                    const float bSdr = bHdr * scale;
+
+                    if (wantGainmap && ly >= kHaloRows && ly < bufH - kHaloRows) {
+                        if ((gy % 4 == 0) && (x % 4 == 0)) {
+                            const int32_t gmx = std::min(gainmapWidth - 1, x / 4);
+                            const int32_t gmy = std::min(gainmapHeight - 1, gy / 4);
+                            const float hdrY = std::max(1e-4f, 0.2126f * rHdr + 0.7152f * gHdr + 0.0722f * bHdr);
+                            const float sdrY = std::max(1e-4f, 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr);
+                            gmLog2[static_cast<size_t>(gmy) * gainmapWidth + gmx] =
+                                std::log2(std::clamp(hdrY / sdrY, 1.f, 4.f));
+                        }
+                    }
+
+                    // Convert to perceptual sRGB & apply rich contrast S-curve.
+                    float r = applyRichContrastCurve(linearToSrgb(rSdr), params.contrastStrength);
+                    float g = applyRichContrastCurve(linearToSrgb(gSdr), params.contrastStrength);
+                    float b = applyRichContrastCurve(linearToSrgb(bSdr), params.contrastStrength);
+
+                    float yS = 0.f, uS = 0.f, vS = 0.f;
+                    rgbToYuv(r, g, b, yS, uS, vS);
+                    rowYuv[x * 3 + 0] = yS;
+                    rowYuv[x * 3 + 1] = uS;
+                    rowYuv[x * 3 + 2] = vS;
+                }
             }
-        }
+
+            // 2. Edge-preserving PERCEPTUAL YUV chroma bilateral denoise.
+            // Runs in sRGB YUV so fine edges (mosquito net, hair, flowers) stay sharp with zero color bleed!
+            for (int pass = 0; pass < params.chromaDenoisePasses; ++pass) {
+                const float* src = yuvStrip.data();
+                float* dst = yuvTmp.data();
+                std::memcpy(dst, src, static_cast<size_t>(w) * bufH * 3 * sizeof(float));
+
+                const int32_t radius = (pass == 0) ? 2 : 3;
+                const int32_t step = (pass == 0) ? 1 : 2;
+                for (int32_t ly = radius; ly < bufH - radius; ++ly) {
+                    const float* rowC = src + static_cast<size_t>(ly) * w * 3;
+                    float* outC = dst + static_cast<size_t>(ly) * w * 3;
+                    for (int32_t x = 0; x < w; ++x) {
+                        const float cy = rowC[x * 3 + 0];
+                        const float cu = rowC[x * 3 + 1];
+                        const float cv = rowC[x * 3 + 2];
+
+                        float wSum = 1.f;
+                        float uSum = cu;
+                        float vSum = cv;
+                        for (int32_t dy = -radius; dy <= radius; dy += step) {
+                            const float* rowN = src + static_cast<size_t>(ly + dy) * w * 3;
+                            for (int32_t dx = -radius; dx <= radius; dx += step) {
+                                if (dx == 0 && dy == 0) continue;
+                                const int32_t nx = std::clamp(x + dx, 0, w - 1);
+                                const float dY = rowN[nx * 3 + 0] - cy;
+                                const float dU = rowN[nx * 3 + 1] - cu;
+                                const float dV = rowN[nx * 3 + 2] - cv;
+                                const float wt = std::exp(-(dY * dY * 2.2f + (dU * dU + dV * dV) * 3.0f) * invSigma2);
+                                wSum += wt;
+                                uSum += rowN[nx * 3 + 1] * wt;
+                                vSum += rowN[nx * 3 + 2] * wt;
+                            }
+                        }
+                        outC[x * 3 + 1] = uSum / wSum;
+                        outC[x * 3 + 2] = vSum / wSum;
+                    }
+                }
+                yuvStrip.swap(yuvTmp);
+            }
+
+            // 3. Vibrance, saturation, subtle skin warmth (iPhone), and extract Y for 2-band clarity/sharpen.
+            for (int32_t ly = 0; ly < bufH; ++ly) {
+                float* row = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
+                float* outLuma = lumaStrip.data() + static_cast<size_t>(ly) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    const float yS = row[x * 3 + 0];
+                    float uS = row[x * 3 + 1];
+                    float vS = row[x * 3 + 2];
+
+                    const float chromaMag = std::sqrt(uS * uS + vS * vS);
+                    const float vibBoost = 1.f + params.vibrance * clamp01(1.f - chromaMag * 3.2f);
+                    const float satMul = params.saturation * vibBoost;
+                    uS *= satMul;
+                    vS *= satMul;
+
+                    if (params.warmSkinBoost > 0.f && vS > 0.01f && uS < 0.02f) {
+                        const float skinMask = clamp01(1.f - std::abs(yS - 0.56f) * 2.2f);
+                        vS += params.warmSkinBoost * skinMask * 0.45f;
+                        uS -= params.warmSkinBoost * skinMask * 0.22f;
+                    }
+
+                    row[x * 3 + 1] = uS;
+                    row[x * 3 + 2] = vS;
+                    outLuma[x] = yS;
+                }
+            }
+
+            // 4. 2-band perceptual luminance enhancement:
+            //    - fine unsharp mask (radius 1) for crisp mesh/text/foliage edges
+            //    - mid-frequency clarity (radius 4) for rich DSLR/Pixel dimensional depth!
+            boxBlurH(lumaStrip.data(), scratch.data(), 1, bufH);
+            boxBlurV(scratch.data(), smallBlur.data(), 1, bufH);
+            boxBlurH(lumaStrip.data(), scratch.data(), 4, bufH);
+            boxBlurV(scratch.data(), largeBlur.data(), 4, bufH);
+
+            // 5. Write interior rows to final interleaved 8-bit RGB buffer.
+            for (int32_t y = stripY0; y < stripY1; ++y) {
+                const int32_t ly = (y - stripY0) + kHaloRows;
+                const float* row = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
+                const float* origY = lumaStrip.data() + static_cast<size_t>(ly) * w;
+                const float* blurS = smallBlur.data() + static_cast<size_t>(ly) * w;
+                const float* blurL = largeBlur.data() + static_cast<size_t>(ly) * w;
+                uint8_t* out = outRgbInterleaved + static_cast<size_t>(y) * w * 3;
+
+                for (int32_t x = 0; x < w; ++x) {
+                    const float y0 = origY[x];
+                    const float fine = std::clamp(y0 - blurS[x], -params.sharpenHaloClamp, params.sharpenHaloClamp);
+                    const float mid = std::clamp(y0 - blurL[x], -0.14f, 0.14f);
+                    const float shadowGate = clamp01((y0 - 0.03f) / 0.12f);
+                    const float yEnh = clamp01(
+                        y0 + mid * params.clarityStrength +
+                        fine * params.sharpenStrength * (0.45f + 0.55f * shadowGate));
+
+                    float r = 0.f, g = 0.f, b = 0.f;
+                    yuvToRgb(yEnh, row[x * 3 + 1], row[x * 3 + 2], r, g, b);
+                    out[x * 3 + 0] = static_cast<uint8_t>(std::lround(clamp01(r) * 255.f));
+                    out[x * 3 + 1] = static_cast<uint8_t>(std::lround(clamp01(g) * 255.f));
+                    out[x * 3 + 2] = static_cast<uint8_t>(std::lround(clamp01(b) * 255.f));
+                }
+            }
         }
     };
 
@@ -559,7 +538,6 @@ bool runFinishIsp(const uint16_t* mergedBayer,
         }
     }
 
-    // 3. Finalize optional Ultra HDR gain map (normalized uint8 + log2 min/max metadata).
     if (wantGainmap) {
         float minLog = 0.f;
         float maxLog = 0.01f;
@@ -569,8 +547,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
         }
         const float span = std::max(0.01f, maxLog - minLog);
         for (size_t i = 0; i < gmLog2.size(); ++i) {
-            const float norm = clamp01((gmLog2[i] - minLog) / span);
-            outGainmapOrNull[i] = static_cast<uint8_t>(std::lround(norm * 255.f));
+            outGainmapOrNull[i] = static_cast<uint8_t>(std::lround(clamp01((gmLog2[i] - minLog) / span) * 255.f));
         }
         stats.gainmapMinLog2 = minLog;
         stats.gainmapMaxLog2 = maxLog;

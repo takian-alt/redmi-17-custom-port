@@ -278,6 +278,120 @@ void bench4kMemory() {
     CHECK(peakMb <= 240.0, "peak RSS exceeded budget in 4K 10-frame test");
 }
 
+void testNoBlockyJumpsOnFlatAndRepeatingMesh() {
+    std::printf("Running testNoBlockyJumpsOnFlatAndRepeatingMesh...\n");
+    constexpr int w = 512, h = 512;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 400;
+
+    auto makeRoom = [&](float sx, float sy, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> d(0.f, 6.f);
+        std::vector<uint16_t> img(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float fx = static_cast<float>(x) + sx;
+                const float fy = static_cast<float>(y) + sy;
+                float luma = 0.50f;
+                // Left half: flat indoor wall + cabinet edge anchor.
+                if (fx < 256.f) {
+                    luma = (fy > 180.f && fx < 120.f) ? 0.16f : 0.62f;
+                } else {
+                    // Right half: repeating periodic mesh (like a mosquito net!).
+                    luma = 0.35f + 0.18f * std::sin(fx * 0.55f) * std::sin(fy * 0.55f);
+                }
+                const float val = 64.f + luma * 959.f + d(rng);
+                img[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::clamp(std::lround(val), 0L, 1023L));
+            }
+        }
+        return img;
+    };
+
+    const auto ref = makeRoom(0.f, 0.f, 7);
+    const auto alt = makeRoom(-10.f, 14.f, 8);
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::HDR_PLUS, ColorProfile::PIXEL),
+          "room init failed");
+    CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2),
+          "room accumulate failed");
+
+    const auto& offs = merger.lastOffsets();
+    const int tx = merger.numTilesX();
+    const int ty = merger.numTilesY();
+    int maxNeighborJump = 0;
+    for (int y = 0; y < ty; ++y) {
+        for (int x = 0; x < tx - 1; ++x) {
+            const Offset2i a = offs[static_cast<size_t>(y) * tx + x];
+            const Offset2i b = offs[static_cast<size_t>(y) * tx + (x + 1)];
+            maxNeighborJump = std::max(maxNeighborJump, std::abs(a.x - b.x) + std::abs(a.y - b.y));
+        }
+    }
+    const auto& st = merger.stats();
+    std::printf("  Global shift=(%d,%d) expected=(+10,-14), maxNeighborJump=%dpx\n",
+                st.lastGlobalShiftX, st.lastGlobalShiftY, maxNeighborJump);
+    CHECK(std::abs(st.lastGlobalShiftX - 10) <= 2 && std::abs(st.lastGlobalShiftY - (-14)) <= 2,
+          "global shift failed on flat wall + repeating mesh");
+    CHECK(maxNeighborJump <= 6, "detected blocky tile jump between neighbors!");
+}
+
+void testIndoorContrastAndBlackPoint() {
+    std::printf("Running testIndoorContrastAndBlackPoint...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.6f; meta.wbGains[1] = 1.0f; meta.wbGains[2] = 1.0f; meta.wbGains[3] = 1.5f;
+    meta.iso = 320;
+
+    // Simulate dim indoor scene with stray flare haze (dark wood 0.05, shadow 0.03, wall 0.30, bright 0.72).
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float luma;
+            if (x < w / 3 && y > h / 3) luma = 0.05f;       // dark wooden cabinet
+            else if (x < w / 3) luma = 0.035f;              // deep corner shadow (with haze)
+            else if (x < 2 * w / 3) luma = 0.14f + 0.06f * std::sin(x * 0.25f) * std::cos(y * 0.25f); // mesh
+            else luma = 0.45f;                              // bright wall
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float wbInv = (c == 0) ? (1.f / 1.6f) : ((c == 3) ? (1.f / 1.5f) : 1.f);
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + luma * wbInv * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::PIXEL, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "indoor finish failed");
+
+    std::vector<float> lumas;
+    lumas.reserve(static_cast<size_t>(w) * h);
+    double sum = 0.0;
+    for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+        const float y = 0.2126f * rgb[i * 3] + 0.7152f * rgb[i * 3 + 1] + 0.0722f * rgb[i * 3 + 2];
+        lumas.push_back(y);
+        sum += y;
+    }
+    const double mean = sum / lumas.size();
+    double var = 0.0;
+    for (float y : lumas) var += (y - mean) * (y - mean);
+    const double stdDev = std::sqrt(var / lumas.size());
+    std::sort(lumas.begin(), lumas.end());
+    const float p5 = lumas[static_cast<size_t>(0.05f * lumas.size())];
+    const float p95 = lumas[static_cast<size_t>(0.95f * lumas.size())];
+    std::printf("  Indoor PIXEL stats: p5=%.1f mean=%.1f p95=%.1f std=%.1f\n", p5, mean, p95, stdDev);
+    CHECK(p5 <= 70.f, "shadows look milky/washed-out (p5 > 70)");
+    CHECK(stdDev >= 38.0, "contrast too flat (std < 38)");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -290,6 +404,8 @@ int main(int argc, char** argv) {
     testNoiseReductionSnr();
     testFrontBggrColorAndBounds();
     testPixelVsIphoneProfiles();
+    testNoBlockyJumpsOnFlatAndRepeatingMesh();
+    testIndoorContrastAndBlackPoint();
     if (runBench) {
         bench4kMemory();
     }

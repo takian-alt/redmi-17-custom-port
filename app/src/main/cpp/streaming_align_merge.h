@@ -22,15 +22,17 @@ struct AlignmentPyramid {
 };
 
 /**
- * Memory-bounded streaming HDR+ aligner & merger.
+ * Memory-bounded streaming HDR+ aligner & merger (v0.2 — block-free!).
  *
- * Peak memory for 4096x3072 regardless of burst frame count (N=6 or N=12):
- *   ref_       : 24.0 MiB (uint16)
- *   refPyr_    :  6.4 MiB (uint16)
- *   altPyr_    :  6.4 MiB (uint16, reused per alternate frame)
- *   accumNum_  : 48.0 MiB (uint32)
- *   tileWSum_  :  0.2 MiB (uint32)
- *   Total      : ~85 MiB (direct buffer input) / ~109 MiB (padded stride)
+ * Key upgrades over v0.1:
+ *  1. Global coarse-to-fine camera translation estimate (l2 -> l1 -> l0) using robust
+ *     multi-patch SAD, so smooth walls and repeating textures (mosquito nets, blinds)
+ *     never jump into independent rectangular false minima.
+ *  2. Local per-tile refinement tightly constrained around global shift (+-4 px in l0 =
+ *     +-8 px full-res) with a smoothness penalty favoring coherent motion.
+ *  3. 3x3 spatial outlier suppression on tile offsets before merging.
+ *  4. Out-of-bounds pixels are skipped (zero weight) instead of edge-clamped (no border streaks!).
+ *  5. Strict temporal rejection + whole-frame fallback when handheld shake is too large.
  */
 class StreamingAlignMerge {
 public:
@@ -40,7 +42,6 @@ public:
 
     StreamingAlignMerge() = default;
 
-    // Initializes reference frame (frame 0). Copies reference into internal buffer.
     bool init(const uint8_t* rawBytes,
               int32_t rowStrideBytes,
               int32_t pixelStrideBytes,
@@ -48,24 +49,17 @@ public:
               CaptureMode mode,
               ColorProfile profile);
 
-    // Aligns one alternate frame to ref_, accumulates weighted tiles, and returns.
-    // Caller may immediately close/recycle rawBytes after this returns.
     bool accumulate(const uint8_t* rawBytes,
                     int32_t rowStrideBytes,
                     int32_t pixelStrideBytes);
 
-    // Finalizes weighted average into denoised 16-bit Bayer buffer and frees
-    // pyramid/accumulator working memory before finishing begins.
     std::vector<uint16_t> finalize();
 
-    // Exposes stats gathered during align/merge.
     const BurstStats& stats() const { return stats_; }
     const FrameMetadata& metadata() const { return meta_; }
     CaptureMode mode() const { return mode_; }
     int32_t numTilesX() const { return numTx_; }
     int32_t numTilesY() const { return numTy_; }
-
-    // Exposed for unit testing exact alignment recovery.
     const std::vector<Offset2i>& lastOffsets() const { return tileOffsets_; }
 
 private:
@@ -76,21 +70,21 @@ private:
 
     void buildPyramid(const uint16_t* raw, AlignmentPyramid& pyr) const;
 
-    void alignLayer(const uint16_t* refLayer,
-                    const uint16_t* altLayer,
-                    int32_t lw, int32_t lh,
-                    int32_t prevTx, int32_t prevTy,
-                    const Offset2i* prevOffsets,
-                    Offset2i* curOffsets,
-                    int32_t curTx, int32_t curTy,
-                    int32_t minPrevX, int32_t maxPrevX,
-                    int32_t minPrevY, int32_t maxPrevY) const;
+    Offset2i estimateGlobalShift(const AlignmentPyramid& refPyr,
+                                 const AlignmentPyramid& altPyr) const;
 
-    static int32_t sad16x16(const uint16_t* refLayer,
-                            const uint16_t* altLayer,
-                            int32_t lw, int32_t lh,
-                            int32_t rx, int32_t ry,
-                            int32_t ax, int32_t ay);
+    static int64_t globalLayerSad(const uint16_t* refLayer,
+                                  const uint16_t* altLayer,
+                                  int32_t lw, int32_t lh,
+                                  int32_t dx, int32_t dy,
+                                  int32_t stride);
+
+    static int32_t sad16x16Valid(const uint16_t* refLayer,
+                                 const uint16_t* altLayer,
+                                 int32_t lw, int32_t lh,
+                                 int32_t rx, int32_t ry,
+                                 int32_t ax, int32_t ay,
+                                 int32_t& validCount);
 
     void precomputeWindow();
 
@@ -105,21 +99,20 @@ private:
     int32_t numTy_ = 0;
     int32_t numThreads_ = 4;
 
-    float scaleTo16_ = 1.f; // Normalizes sensor range (e.g. 10-bit 0..1023) to 0..65535 for thresholds.
+    float scaleTo16_ = 1.f;
 
     std::vector<uint16_t> ref_;
     AlignmentPyramid refPyr_;
     AlignmentPyramid altPyr_;
-    std::vector<uint16_t> altScratch_; // Only allocated if rowStride != width*2 or pixelStride != 2.
+    std::vector<uint16_t> altScratch_;
 
     std::vector<uint32_t> accumNum_;
     std::vector<uint32_t> tileWSum_;
     std::vector<Offset2i> tileOffsets_;
-    std::vector<uint32_t> tileWeights_; // Quantized [0..kWeightScale]
-    std::vector<Offset2i> alignL2_;
-    std::vector<Offset2i> alignL1_;
+    std::vector<Offset2i> tileOffsetsRaw_;
+    std::vector<uint32_t> tileWeights_;
 
-    uint16_t winLut_[kTileSize]{}; // Raised cosine quantized [0..256]
+    uint16_t winLut_[kTileSize]{};
     bool initialized_ = false;
     double totalWeightAccum_ = 0.0;
     int64_t totalTileCount_ = 0;

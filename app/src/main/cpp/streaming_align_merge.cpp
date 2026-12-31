@@ -1,6 +1,7 @@
 #include "streaming_align_merge.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -18,8 +19,9 @@ namespace r17isp {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr int32_t kMaxTileWeight = 32; // 0..32 fixed-point temporal weight (ref frame = 32)
-constexpr int32_t kWinMax = 32;        // 1D raised cosine quantized 0..32; 2D >> 5 -> 0..32
+constexpr int32_t kMaxTileWeight = 32;
+constexpr int32_t kWinMax = 32;
+constexpr int32_t kLocalSearchRadius = 4; // +-4 px in l0 = +-8 px full-res around global shift
 
 inline int32_t mirrorIndex(int32_t idx, int32_t size) {
     if (size <= 1) return 0;
@@ -135,6 +137,24 @@ void gaussDown4(const uint16_t* src, int32_t sw, int32_t sh,
     });
 }
 
+inline int32_t medianOf9(std::array<int32_t, 9>& vals, int count) {
+    std::sort(vals.begin(), vals.begin() + count);
+    return vals[count / 2];
+}
+
+// Per-pixel tile contribution accumulator helper.
+// Returns true if (x + o.x, y + o.y) is inside image bounds (NEVER clamps edge streaks!).
+inline bool sampleShiftedPixel(const uint16_t* altPtr, int32_t w, int32_t h,
+                               int32_t x, int32_t y, Offset2i o, uint16_t& outVal) {
+    const int32_t ax = x + o.x;
+    const int32_t ay = y + o.y;
+    if (ax < 0 || ax >= w || ay < 0 || ay >= h) {
+        return false;
+    }
+    outVal = altPtr[static_cast<size_t>(ay) * w + ax];
+    return true;
+}
+
 } // namespace
 
 int64_t getCurrentPeakRssKb() {
@@ -198,16 +218,156 @@ void StreamingAlignMerge::buildPyramid(const uint16_t* raw, AlignmentPyramid& py
     gaussDown4(pyr.l1.data(), pyr.w1, pyr.h1, pyr.l2.data(), pyr.w2, pyr.h2, numThreads_);
 }
 
-int32_t StreamingAlignMerge::sad16x16(const uint16_t* refLayer,
-                                      const uint16_t* altLayer,
-                                      int32_t lw, int32_t lh,
-                                      int32_t rx, int32_t ry,
-                                      int32_t ax, int32_t ay) {
-    int32_t total = 0;
-    const bool fastRef = (rx >= 0 && ry >= 0 && rx + 16 <= lw && ry + 16 <= lh);
-    const bool fastAlt = (ax >= 0 && ay >= 0 && ax + 16 <= lw && ay + 16 <= lh);
+int64_t StreamingAlignMerge::globalLayerSad(const uint16_t* refLayer,
+                                            const uint16_t* altLayer,
+                                            int32_t lw, int32_t lh,
+                                            int32_t dx, int32_t dy,
+                                            int32_t stride) {
+    // Only compare overlapping interior region so edge motion doesn't bias global shift.
+    const int32_t marginX = std::max(1, lw / 10);
+    const int32_t marginY = std::max(1, lh / 10);
+    const int32_t xStart = std::max(marginX, -dx);
+    const int32_t xEnd = std::min(lw - marginX, lw - dx);
+    const int32_t yStart = std::max(marginY, -dy);
+    const int32_t yEnd = std::min(lh - marginY, lh - dy);
+    if (xEnd <= xStart || yEnd <= yStart) return INT64_MAX / 4;
 
-    if (fastRef && fastAlt) {
+    int64_t sum = 0;
+    int64_t count = 0;
+    for (int32_t y = yStart; y < yEnd; y += stride) {
+        const uint16_t* rp = refLayer + static_cast<size_t>(y) * lw;
+        const uint16_t* ap = altLayer + static_cast<size_t>(y + dy) * lw;
+        for (int32_t x = xStart; x < xEnd; x += stride) {
+            sum += std::abs(static_cast<int32_t>(rp[x]) - static_cast<int32_t>(ap[x + dx]));
+            ++count;
+        }
+    }
+    if (count < 16) return INT64_MAX / 4;
+    // Normalize per pixel so different overlaps compare fairly.
+    return (sum * 1024LL) / count;
+}
+
+Offset2i StreamingAlignMerge::estimateGlobalShift(const AlignmentPyramid& refPyr,
+                                                  const AlignmentPyramid& altPyr) const {
+    // Stage 1: Coarse search on l2 (covers up to +-128 px full-res handheld shake).
+    const int32_t r2 = std::min(2, std::min(refPyr.w2, refPyr.h2) / 4);
+    int64_t bestScore = INT64_MAX;
+    int32_t b2x = 0, b2y = 0;
+    for (int32_t dy = -r2; dy <= r2; ++dy) {
+        for (int32_t dx = -r2; dx <= r2; ++dx) {
+            const int64_t s = globalLayerSad(refPyr.l2.data(), altPyr.l2.data(),
+                                             refPyr.w2, refPyr.h2, dx, dy, 1) +
+                              (std::abs(dx) + std::abs(dy)) * 45LL;
+            if (s < bestScore) {
+                bestScore = s;
+                b2x = dx;
+                b2y = dy;
+            }
+        }
+    }
+
+    // Stage 2: Refine on l1 — ALWAYS test (0,0) alongside 4*l2 winner so periodic aliasing never wins!
+    std::array<Offset2i, 2> l1Seeds = { Offset2i{0, 0}, Offset2i{b2x * 4, b2y * 4} };
+    const int numSeeds = (b2x == 0 && b2y == 0) ? 1 : 2;
+    const int32_t l1Stride = (refPyr.w1 <= 128) ? 1 : 2;
+    bestScore = INT64_MAX;
+    int32_t b1x = 0, b1y = 0;
+    for (int si = 0; si < numSeeds; ++si) {
+        const Offset2i seed = l1Seeds[si];
+        for (int32_t dy = -4; dy <= 4; ++dy) {
+            for (int32_t dx = -4; dx <= 4; ++dx) {
+                const int32_t cx = seed.x + dx;
+                const int32_t cy = seed.y + dy;
+                // Break periodic-texture ties toward smaller handheld camera shift.
+                const int64_t s = globalLayerSad(refPyr.l1.data(), altPyr.l1.data(),
+                                                 refPyr.w1, refPyr.h1, cx, cy, l1Stride) +
+                                  (std::abs(cx) + std::abs(cy)) * 18LL;
+                if (s < bestScore) {
+                    bestScore = s;
+                    b1x = cx;
+                    b1y = cy;
+                }
+            }
+        }
+    }
+
+    // Stage 3: Fine refinement on l0 (+-4 around 4*l1) using spatially distributed interior patches
+    // (prevents a single repeating mosquito net from dominating the global shift!).
+    struct PatchScore { int32_t rx, ry; };
+    std::vector<PatchScore> patches;
+    const int32_t marginX = std::max(16, refPyr.w0 / 12);
+    const int32_t marginY = std::max(16, refPyr.h0 / 12);
+    const int32_t stepX = std::max(16, (refPyr.w0 - 2 * marginX) / 8);
+    const int32_t stepY = std::max(16, (refPyr.h0 - 2 * marginY) / 6);
+
+    for (int32_t ry = marginY; ry + 16 < refPyr.h0 - marginY; ry += stepY) {
+        for (int32_t rx = marginX; rx + 16 < refPyr.w0 - marginX; rx += stepX) {
+            int64_t grad = 0;
+            for (int32_t py = 0; py < 16; py += 2) {
+                const uint16_t* row = refPyr.l0.data() + static_cast<size_t>(ry + py) * refPyr.w0 + rx;
+                const uint16_t* rowD = row + refPyr.w0;
+                for (int32_t px = 0; px < 14; px += 2) {
+                    grad += std::abs(static_cast<int32_t>(row[px + 2]) - static_cast<int32_t>(row[px])) +
+                            std::abs(static_cast<int32_t>(rowD[px]) - static_cast<int32_t>(row[px]));
+                }
+            }
+            if (grad > 64) {
+                patches.push_back({rx, ry});
+            }
+        }
+    }
+    if (patches.empty()) return Offset2i{b1x * 4, b1y * 4};
+    if (patches.size() > 32) {
+        std::vector<PatchScore> kept;
+        kept.reserve(32);
+        const size_t stride = std::max<size_t>(1, patches.size() / 32);
+        for (size_t i = 0; i < patches.size() && kept.size() < 32; i += stride) {
+            kept.push_back(patches[i]);
+        }
+        patches.swap(kept);
+    }
+
+    const int32_t gx0 = b1x * 4;
+    const int32_t gy0 = b1y * 4;
+    bestScore = INT64_MAX;
+    int32_t bx = gx0, by = gy0;
+
+    // Also include (gx0, gy0 - 4) / (0, 0) implicitly via wider +-6 refinement around l1 winner.
+    for (int32_t dy = -6; dy <= 6; ++dy) {
+        for (int32_t dx = -6; dx <= 6; ++dx) {
+            const int32_t cx = gx0 + dx;
+            const int32_t cy = gy0 + dy;
+            int64_t sadSum = 0;
+            int64_t validSum = 0;
+            for (const auto& patch : patches) {
+                int32_t valid = 0;
+                sadSum += sad16x16Valid(refPyr.l0.data(), altPyr.l0.data(),
+                                        refPyr.w0, refPyr.h0,
+                                        patch.rx, patch.ry,
+                                        patch.rx + cx, patch.ry + cy, valid);
+                validSum += valid;
+            }
+            if (validSum < 256) continue;
+            const int64_t score = (sadSum * 1024LL) / validSum + (std::abs(cx) + std::abs(cy)) * 12LL;
+            if (score < bestScore) {
+                bestScore = score;
+                bx = cx;
+                by = cy;
+            }
+        }
+    }
+    return Offset2i{bx, by};
+}
+
+int32_t StreamingAlignMerge::sad16x16Valid(const uint16_t* refLayer,
+                                           const uint16_t* altLayer,
+                                           int32_t lw, int32_t lh,
+                                           int32_t rx, int32_t ry,
+                                           int32_t ax, int32_t ay,
+                                           int32_t& validCount) {
+    if (rx >= 0 && ry >= 0 && rx + 16 <= lw && ry + 16 <= lh &&
+        ax >= 0 && ay >= 0 && ax + 16 <= lw && ay + 16 <= lh) {
+        validCount = 256;
 #if defined(__ARM_NEON)
         uint32x4_t acc = vdupq_n_u32(0);
         for (int32_t dy = 0; dy < 16; ++dy) {
@@ -218,8 +378,9 @@ int32_t StreamingAlignMerge::sad16x16(const uint16_t* refLayer,
             acc = vpadalq_u16(acc, d0);
             acc = vpadalq_u16(acc, d1);
         }
-        total = static_cast<int32_t>(vaddvq_u32(acc));
+        return static_cast<int32_t>(vaddvq_u32(acc));
 #else
+        int32_t total = 0;
         for (int32_t dy = 0; dy < 16; ++dy) {
             const uint16_t* rp = refLayer + static_cast<size_t>(ry + dy) * lw + rx;
             const uint16_t* ap = altLayer + static_cast<size_t>(ay + dy) * lw + ax;
@@ -227,68 +388,28 @@ int32_t StreamingAlignMerge::sad16x16(const uint16_t* refLayer,
                 total += std::abs(static_cast<int32_t>(rp[dx]) - static_cast<int32_t>(ap[dx]));
             }
         }
-#endif
         return total;
+#endif
     }
 
+    int32_t total = 0;
+    int32_t valid = 0;
     for (int32_t dy = 0; dy < 16; ++dy) {
-        const int32_t rry = mirrorIndex(ry + dy, lh);
-        const int32_t ary = mirrorIndex(ay + dy, lh);
+        const int32_t rry = ry + dy;
+        const int32_t ary = ay + dy;
+        if (rry < 0 || rry >= lh || ary < 0 || ary >= lh) continue;
         const uint16_t* rp = refLayer + static_cast<size_t>(rry) * lw;
         const uint16_t* ap = altLayer + static_cast<size_t>(ary) * lw;
         for (int32_t dx = 0; dx < 16; ++dx) {
-            const int32_t rrx = mirrorIndex(rx + dx, lw);
-            const int32_t arx = mirrorIndex(ax + dx, lw);
+            const int32_t rrx = rx + dx;
+            const int32_t arx = ax + dx;
+            if (rrx < 0 || rrx >= lw || arx < 0 || arx >= lw) continue;
             total += std::abs(static_cast<int32_t>(rp[rrx]) - static_cast<int32_t>(ap[arx]));
+            ++valid;
         }
     }
+    validCount = valid;
     return total;
-}
-
-void StreamingAlignMerge::alignLayer(const uint16_t* refLayer,
-                                     const uint16_t* altLayer,
-                                     int32_t lw, int32_t lh,
-                                     int32_t prevTx, int32_t prevTy,
-                                     const Offset2i* prevOffsets,
-                                     Offset2i* curOffsets,
-                                     int32_t curTx, int32_t curTy,
-                                     int32_t minPrevX, int32_t maxPrevX,
-                                     int32_t minPrevY, int32_t maxPrevY) const {
-    parallelForRows(0, curTy, numThreads_, [=](int32_t ty0, int32_t ty1) {
-        for (int32_t ty = ty0; ty < ty1; ++ty) {
-            const int32_t ry = ty * 8; // T_SIZE_2 / 2 = 8 in layer coordinates
-            for (int32_t tx = 0; tx < curTx; ++tx) {
-                const int32_t rx = tx * 8;
-                int32_t baseOx = 0;
-                int32_t baseOy = 0;
-                if (prevOffsets != nullptr) {
-                    const int32_t ptx = std::clamp(tx / 4, 0, prevTx - 1);
-                    const int32_t pty = std::clamp(ty / 4, 0, prevTy - 1);
-                    const Offset2i p = prevOffsets[pty * prevTx + ptx];
-                    baseOx = 4 * std::clamp(p.x, minPrevX, maxPrevX);
-                    baseOy = 4 * std::clamp(p.y, minPrevY, maxPrevY);
-                }
-
-                int32_t bestScore = INT32_MAX;
-                int32_t bestDx = 0;
-                int32_t bestDy = 0;
-                for (int32_t dy = -4; dy <= 3; ++dy) {
-                    for (int32_t dx = -4; dx <= 3; ++dx) {
-                        const int32_t score = sad16x16(
-                            refLayer, altLayer, lw, lh,
-                            rx, ry,
-                            rx + baseOx + dx, ry + baseOy + dy);
-                        if (score < bestScore) {
-                            bestScore = score;
-                            bestDx = dx;
-                            bestDy = dy;
-                        }
-                    }
-                }
-                curOffsets[ty * curTx + tx] = Offset2i{baseOx + bestDx, baseOy + bestDy};
-            }
-        }
-    });
 }
 
 bool StreamingAlignMerge::init(const uint8_t* rawBytes,
@@ -327,15 +448,8 @@ bool StreamingAlignMerge::init(const uint8_t* rawBytes,
     const size_t numTiles = static_cast<size_t>(numTx_) * numTy_;
     tileWSum_.assign(numTiles, static_cast<uint32_t>(kMaxTileWeight));
     tileOffsets_.assign(numTiles, Offset2i{0, 0});
+    tileOffsetsRaw_.assign(numTiles, Offset2i{0, 0});
     tileWeights_.assign(numTiles, static_cast<uint32_t>(kMaxTileWeight));
-
-    // Pre-allocate reusable alignment scratch buffers.
-    const int32_t l1Tx = std::max(1, (numTx_ + 3) / 4);
-    const int32_t l1Ty = std::max(1, (numTy_ + 3) / 4);
-    const int32_t l2Tx = std::max(1, (l1Tx + 3) / 4);
-    const int32_t l2Ty = std::max(1, (l1Ty + 3) / 4);
-    alignL1_.resize(static_cast<size_t>(l1Tx) * l1Ty);
-    alignL2_.resize(static_cast<size_t>(l2Tx) * l2Ty);
 
     // Seed accumulator with reference frame (weight = kMaxTileWeight).
     parallelForRows(0, h_, numThreads_, [this](int32_t y0, int32_t y1) {
@@ -384,7 +498,6 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
 
     const auto tStart = std::chrono::steady_clock::now();
 
-    // Zero-copy path if camera ImageReader direct buffer is tightly packed uint16.
     const uint16_t* altPtr = nullptr;
     if (pixelStrideBytes == 2 && rowStrideBytes == w_ * 2) {
         altPtr = reinterpret_cast<const uint16_t*>(rawBytes);
@@ -395,29 +508,75 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
 
     buildPyramid(altPtr, altPyr_);
 
-    const int32_t l1Tx = std::max(1, (numTx_ + 3) / 4);
-    const int32_t l1Ty = std::max(1, (numTy_ + 3) / 4);
-    const int32_t l2Tx = std::max(1, (l1Tx + 3) / 4);
-    const int32_t l2Ty = std::max(1, (l1Ty + 3) / 4);
+    // Step 1: Global coarse-to-fine camera translation estimate (eliminates macro-block jumps!).
+    const Offset2i gShift = estimateGlobalShift(refPyr_, altPyr_);
+    stats_.lastGlobalShiftX = gShift.x * 2;
+    stats_.lastGlobalShiftY = gShift.y * 2;
 
-    // Coarse-to-fine hierarchical alignment matching hdr-plus/src/align.cpp.
-    alignLayer(refPyr_.l2.data(), altPyr_.l2.data(), refPyr_.w2, refPyr_.h2,
-               0, 0, nullptr, alignL2_.data(), l2Tx, l2Ty, 0, 0, 0, 0);
+    // Step 2: Constrained local tile refinement around global shift with smoothness bias.
+    // Smoothness penalty scales with sensor dynamic range (~0.8% per pixel deviation).
+    const float regPenaltyPerPx = 0.012f * std::max(1.f, meta_.whiteLevel - meta_.blackLevel[0]);
 
-    alignLayer(refPyr_.l1.data(), altPyr_.l1.data(), refPyr_.w1, refPyr_.h1,
-               l2Tx, l2Ty, alignL2_.data(), alignL1_.data(), l1Tx, l1Ty,
-               -4, 3, -4, 3);
+    parallelForRows(0, numTy_, numThreads_, [&](int32_t ty0, int32_t ty1) {
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            const int32_t ry = ty * 8;
+            for (int32_t tx = 0; tx < numTx_; ++tx) {
+                const int32_t rx = tx * 8;
+                float bestCost = 1e30f;
+                int32_t bestOx = gShift.x;
+                int32_t bestOy = gShift.y;
 
-    alignLayer(refPyr_.l0.data(), altPyr_.l0.data(), refPyr_.w0, refPyr_.h0,
-               l1Tx, l1Ty, alignL1_.data(), tileOffsets_.data(), numTx_, numTy_,
-               -20, 15, -20, 15);
+                for (int32_t dy = -kLocalSearchRadius; dy <= kLocalSearchRadius; ++dy) {
+                    for (int32_t dx = -kLocalSearchRadius; dx <= kLocalSearchRadius; ++dx) {
+                        const int32_t ox = gShift.x + dx;
+                        const int32_t oy = gShift.y + dy;
+                        int32_t valid = 0;
+                        const int32_t sad = sad16x16Valid(
+                            refPyr_.l0.data(), altPyr_.l0.data(),
+                            refPyr_.w0, refPyr_.h0,
+                            rx, ry, rx + ox, ry + oy, valid);
+                        if (valid < 192) continue;
+                        const float meanL1 = static_cast<float>(sad) / static_cast<float>(valid);
+                        const float cost = meanL1 + regPenaltyPerPx * (std::abs(dx) + std::abs(dy));
+                        if (cost < bestCost) {
+                            bestCost = cost;
+                            bestOx = ox;
+                            bestOy = oy;
+                        }
+                    }
+                }
+                tileOffsetsRaw_[static_cast<size_t>(ty) * numTx_ + tx] = Offset2i{bestOx, bestOy};
+            }
+        }
+    });
+
+    // Step 3: 3x3 spatial median filter on tile offsets (prevents isolated block flips!).
+    parallelForRows(0, numTy_, numThreads_, [&](int32_t ty0, int32_t ty1) {
+        std::array<int32_t, 9> xs{};
+        std::array<int32_t, 9> ys{};
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            for (int32_t tx = 0; tx < numTx_; ++tx) {
+                int cnt = 0;
+                for (int32_t dy = -1; dy <= 1; ++dy) {
+                    const int32_t ny = std::clamp(ty + dy, 0, numTy_ - 1);
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                        const int32_t nx = std::clamp(tx + dx, 0, numTx_ - 1);
+                        const Offset2i o = tileOffsetsRaw_[static_cast<size_t>(ny) * numTx_ + nx];
+                        xs[cnt] = o.x;
+                        ys[cnt] = o.y;
+                        ++cnt;
+                    }
+                }
+                tileOffsets_[static_cast<size_t>(ty) * numTx_ + tx] =
+                    Offset2i{medianOf9(xs, cnt), medianOf9(ys, cnt)};
+            }
+        }
+    });
 
     const auto tAligned = std::chrono::steady_clock::now();
     stats_.alignMs += std::chrono::duration<double, std::milli>(tAligned - tStart).count();
 
-    // Compute temporal robustness weights per tile (reject motion/ghosting).
-    int64_t acceptedTiles = 0;
-    double frameWeightSum = 0.0;
+    // Step 4: Strict temporal weight computation (rejects out-of-bounds & ghosted tiles cleanly).
     const float minDist = params_.mergeMinDist;
     const float maxDist = params_.mergeMaxDist;
     const float factor = params_.mergeFactor;
@@ -429,12 +588,31 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                 const int32_t rx = tx * 8;
                 const size_t tIdx = static_cast<size_t>(ty) * numTx_ + tx;
                 const Offset2i l0Off = tileOffsets_[tIdx];
-                const int32_t sad = sad16x16(
+
+                // Reject tile completely if shifted tile leaves image bounds (avoids edge seams!).
+                const int32_t fullOx = l0Off.x * 2;
+                const int32_t fullOy = l0Off.y * 2;
+                const int32_t tileX0 = tx * kTileStep;
+                const int32_t tileY0 = ty * kTileStep;
+                if (tileX0 + fullOx < 0 || tileX0 + kTileSize + fullOx > w_ ||
+                    tileY0 + fullOy < 0 || tileY0 + kTileSize + fullOy > h_) {
+                    tileWeights_[tIdx] = 0;
+                    tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
+                    continue;
+                }
+
+                int32_t valid = 0;
+                const int32_t sad = sad16x16Valid(
                     refPyr_.l0.data(), altPyr_.l0.data(),
                     refPyr_.w0, refPyr_.h0,
-                    rx, ry, rx + l0Off.x, ry + l0Off.y);
-                const float meanL1 = (static_cast<float>(sad) / 256.f) * scaleTo16_;
+                    rx, ry, rx + l0Off.x, ry + l0Off.y, valid);
+                if (valid < 224) {
+                    tileWeights_[tIdx] = 0;
+                    tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
+                    continue;
+                }
 
+                const float meanL1 = (static_cast<float>(sad) / static_cast<float>(valid)) * scaleTo16_;
                 uint32_t tw = 0;
                 if (meanL1 <= maxDist) {
                     const float normDist = std::max(1.f, (meanL1 - minDist) / std::max(1.f, factor) + 1.f);
@@ -443,32 +621,34 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                                                           0L, static_cast<long>(kMaxTileWeight)));
                 }
                 tileWeights_[tIdx] = tw;
-                tileWSum_[tIdx] += tw;
-                // Convert l0 offset to full-res EVEN Bayer offset to preserve CFA phase!
-                tileOffsets_[tIdx] = Offset2i{l0Off.x * 2, l0Off.y * 2};
+                tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
             }
         }
     });
 
+    int64_t acceptedTiles = 0;
+    double frameWeightSum = 0.0;
     for (size_t i = 0; i < tileWeights_.size(); ++i) {
         if (tileWeights_[i] > 0) ++acceptedTiles;
         frameWeightSum += static_cast<double>(tileWeights_[i]) / kMaxTileWeight;
     }
 
-    // Reject entire frame only if virtually every tile failed alignment.
-    if (acceptedTiles < static_cast<int64_t>(tileWeights_.size()) / 8) {
-        for (size_t i = 0; i < tileWeights_.size(); ++i) {
-            tileWSum_[i] -= tileWeights_[i];
-        }
+    // Require at least 40% coherent tiles to accept a frame (prevents handheld blur contamination!).
+    if (acceptedTiles < static_cast<int64_t>(tileWeights_.size()) * 2 / 5) {
         ++stats_.framesRejected;
         return true;
+    }
+
+    // Commit accepted tile weights to tileWSum_.
+    for (size_t i = 0; i < tileWeights_.size(); ++i) {
+        tileWSum_[i] += tileWeights_[i];
     }
 
     totalWeightAccum_ += frameWeightSum;
     totalTileCount_ += static_cast<int64_t>(tileWeights_.size());
     ++stats_.framesAccepted;
 
-    // Accumulate weighted, raised-cosine-blended pixels directly into accumNum_.
+    // Accumulate weighted pixels directly into accumNum_. Out-of-bounds pixels skipped cleanly.
     parallelForRows(0, h_, numThreads_, [this, altPtr](int32_t y0, int32_t y1) {
         for (int32_t y = y0; y < y1; ++y) {
             const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
@@ -494,55 +674,33 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                 const size_t i11 = static_cast<size_t>(t1y) * numTx_ + t1x;
 
                 uint32_t addVal = 0;
+                const uint16_t refPix = ref_[static_cast<size_t>(y) * w_ + x];
+                uint16_t sval = refPix;
 
                 const uint32_t tw00 = tileWeights_[i00];
                 if (tw00 > 0) {
-                    const uint32_t c = (wx0 * wy0) >> 5;
-                    const Offset2i o = tileOffsets_[i00];
-                    const int32_t ax = std::clamp(x + o.x, 0, w_ - 1);
-                    const int32_t ay = std::clamp(y + o.y, 0, h_ - 1);
-                    // Preserve Bayer parity if clamped at edge.
-                    const int32_t pax = ((ax ^ x) & 1) ? ((ax > 0) ? ax - 1 : ax + 1) : ax;
-                    const int32_t pay = ((ay ^ y) & 1) ? ((ay > 0) ? ay - 1 : ay + 1) : ay;
-                    addVal += static_cast<uint32_t>(altPtr[static_cast<size_t>(pay) * w_ + pax]) * (c * tw00);
+                    if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i00], sval)) sval = refPix;
+                    addVal += static_cast<uint32_t>(sval) * (((wx0 * wy0) >> 5) * tw00);
                 }
-
                 if (t1x != t0x) {
                     const uint32_t tw10 = tileWeights_[i10];
                     if (tw10 > 0) {
-                        const uint32_t c = (wx1 * wy0) >> 5;
-                        const Offset2i o = tileOffsets_[i10];
-                        const int32_t ax = std::clamp(x + o.x, 0, w_ - 1);
-                        const int32_t ay = std::clamp(y + o.y, 0, h_ - 1);
-                        const int32_t pax = ((ax ^ x) & 1) ? ((ax > 0) ? ax - 1 : ax + 1) : ax;
-                        const int32_t pay = ((ay ^ y) & 1) ? ((ay > 0) ? ay - 1 : ay + 1) : ay;
-                        addVal += static_cast<uint32_t>(altPtr[static_cast<size_t>(pay) * w_ + pax]) * (c * tw10);
+                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i10], sval)) sval = refPix;
+                        addVal += static_cast<uint32_t>(sval) * (((wx1 * wy0) >> 5) * tw10);
                     }
                 }
-
                 if (t1y != t0y) {
                     const uint32_t tw01 = tileWeights_[i01];
                     if (tw01 > 0) {
-                        const uint32_t c = (wx0 * wy1) >> 5;
-                        const Offset2i o = tileOffsets_[i01];
-                        const int32_t ax = std::clamp(x + o.x, 0, w_ - 1);
-                        const int32_t ay = std::clamp(y + o.y, 0, h_ - 1);
-                        const int32_t pax = ((ax ^ x) & 1) ? ((ax > 0) ? ax - 1 : ax + 1) : ax;
-                        const int32_t pay = ((ay ^ y) & 1) ? ((ay > 0) ? ay - 1 : ay + 1) : ay;
-                        addVal += static_cast<uint32_t>(altPtr[static_cast<size_t>(pay) * w_ + pax]) * (c * tw01);
+                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i01], sval)) sval = refPix;
+                        addVal += static_cast<uint32_t>(sval) * (((wx0 * wy1) >> 5) * tw01);
                     }
                 }
-
                 if (t1x != t0x && t1y != t0y) {
                     const uint32_t tw11 = tileWeights_[i11];
                     if (tw11 > 0) {
-                        const uint32_t c = (wx1 * wy1) >> 5;
-                        const Offset2i o = tileOffsets_[i11];
-                        const int32_t ax = std::clamp(x + o.x, 0, w_ - 1);
-                        const int32_t ay = std::clamp(y + o.y, 0, h_ - 1);
-                        const int32_t pax = ((ax ^ x) & 1) ? ((ax > 0) ? ax - 1 : ax + 1) : ax;
-                        const int32_t pay = ((ay ^ y) & 1) ? ((ay > 0) ? ay - 1 : ay + 1) : ay;
-                        addVal += static_cast<uint32_t>(altPtr[static_cast<size_t>(pay) * w_ + pax]) * (c * tw11);
+                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i11], sval)) sval = refPix;
+                        addVal += static_cast<uint32_t>(sval) * (((wx1 * wy1) >> 5) * tw11);
                     }
                 }
 
@@ -609,7 +767,6 @@ std::vector<uint16_t> StreamingAlignMerge::finalize() {
         stats_.avgTileWeight = static_cast<float>(totalWeightAccum_ / static_cast<double>(totalTileCount_));
     }
 
-    // Immediately release pyramid & accumulator memory before finish stage allocates strips!
     std::vector<uint16_t>().swap(ref_);
     std::vector<uint16_t>().swap(refPyr_.l0);
     std::vector<uint16_t>().swap(refPyr_.l1);
@@ -621,8 +778,7 @@ std::vector<uint16_t> StreamingAlignMerge::finalize() {
     std::vector<uint32_t>().swap(accumNum_);
     std::vector<uint32_t>().swap(tileWSum_);
     std::vector<uint32_t>().swap(tileWeights_);
-    std::vector<Offset2i>().swap(alignL1_);
-    std::vector<Offset2i>().swap(alignL2_);
+    std::vector<Offset2i>().swap(tileOffsetsRaw_);
     initialized_ = false;
 
     const auto t1 = std::chrono::steady_clock::now();

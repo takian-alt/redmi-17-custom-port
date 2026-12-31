@@ -463,11 +463,31 @@ class Camera2BurstController(
         }
 
         builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+        if (isBurst) {
+            // Lock AE & AWB across every frame in the burst to eliminate mid-burst exposure/WB drift seams.
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+        }
+
         var evIdx = currentEvIndex
         if (isBurst && targetMode == CaptureMode.HDR_PLUS) {
-            // Protect highlights like Pixel HDR+: underexpose reference burst slightly (-1.0 EV back / -0.5 EV front).
+            // Scene-adaptive HDR+ highlight protection:
+            //   Bright daylight -> -1.0 EV (back) / -0.5 EV (front)
+            //   Indoor / low-light -> -0.33 EV (back) / 0.0 EV (front) for clean shadow SNR & zero haze.
+            val prev = latestPreviewResult
+            val prevIso = prev?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 200
+            val prevExpNs = prev?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
+            val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
             val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
-            val biasEv = if (profile.isFront) -0.5f else -1.0f
+            val biasEv = when {
+                profile.isFront && isBrightDaylight -> -0.5f
+                profile.isFront -> 0.0f
+                isBrightDaylight -> -1.0f
+                else -> -0.33f
+            }
             evIdx += (biasEv / step).roundToInt()
         }
         builder.set(
