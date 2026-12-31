@@ -1,0 +1,263 @@
+package com.takian.redmi17cam.processing
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Gainmap
+import android.graphics.Matrix
+import android.hardware.camera2.DngCreator
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Log
+import androidx.exifinterface.media.ExifInterface
+import com.takian.redmi17cam.camera.CameraDeviceProfile
+import com.takian.redmi17cam.camera.CaptureMode
+import com.takian.redmi17cam.camera.ColorProfile
+import com.takian.redmi17cam.camera.FrameCaptureMeta
+import com.takian.redmi17cam.camera.IspStats
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.pow
+
+data class SavedPhotoResult(
+    val jpegUri: Uri,
+    val dngUri: Uri?,
+    val stats: IspStats,
+)
+
+/**
+ * Single-active-job post-processing pipeline:
+ *  1. Runs libredmi17isp finalize + strip-based finish (producing RGB + optional gain map + optional merged Bayer).
+ *  2. Rotates (and mirrors selfie if needed) into a Bitmap.
+ *  3. Attaches native Android 14+ Gainmap for Ultra HDR JPEG_R output when enabled.
+ *  4. Saves JPEG (96% quality) + EXIF and optional merged 16-bit DNG to DCIM/Redmi17Cam.
+ */
+class PhotoProcessor(private val context: Context) {
+
+    suspend fun finishAndSave(
+        handle: Long,
+        meta: FrameCaptureMeta,
+        cameraProfile: CameraDeviceProfile,
+        colorProfile: ColorProfile,
+        captureMode: CaptureMode,
+        ultraHdrEnabled: Boolean,
+        saveDngEnabled: Boolean,
+    ): SavedPhotoResult? = withContext(Dispatchers.Default) {
+        val w = meta.width
+        val h = meta.height
+        val wantUltraHdr = ultraHdrEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val gmW = if (wantUltraHdr) w / 4 else 0
+        val gmH = if (wantUltraHdr) h / 4 else 0
+
+        val outRgb = ByteBuffer.allocateDirect(w * h * 3)
+        val outGm = if (wantUltraHdr) ByteBuffer.allocateDirect(gmW * gmH) else null
+        val outMergedBayer = if (saveDngEnabled && meta.captureResult != null) {
+            ByteBuffer.allocateDirect(w * h * 2)
+        } else {
+            null
+        }
+
+        val stats = NativeIspBridge.finishBurst(
+            handle = handle,
+            profile = colorProfile,
+            outRgbDirect = outRgb,
+            outGainmapDirect = outGm,
+            gainmapWidth = gmW,
+            gainmapHeight = gmH,
+            outMergedBayerDirect = outMergedBayer,
+        ) ?: return@withContext null
+
+        Log.i(
+            TAG,
+            "ISP stats: ${stats.framesAccepted}/${stats.framesAccepted + stats.framesRejected} frames, " +
+                "align=%.0fms merge=%.0fms finish=%.0fms peakRSS=%.1fMiB".format(
+                    stats.alignMs, stats.mergeMs, stats.finishMs, stats.peakRssMb
+                )
+        )
+
+        val rawBitmap = rgbBufferToBitmap(outRgb, w, h)
+        val rotatedBitmap = rotateBitmap(rawBitmap, meta.rotationDeg, mirrorHorizontal = meta.isFront)
+        if (rotatedBitmap !== rawBitmap) rawBitmap.recycle()
+
+        // Attach Ultra HDR gain map on Android 14+ when enabled.
+        if (wantUltraHdr && outGm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val gmRaw = grayBufferToBitmap(outGm, gmW, gmH)
+            val gmRot = rotateBitmap(gmRaw, meta.rotationDeg, mirrorHorizontal = meta.isFront)
+            if (gmRot !== gmRaw) gmRaw.recycle()
+            val gainmap = Gainmap(gmRot).apply {
+                val minRatio = 2f.pow(stats.gainmapMinLog2.coerceIn(0f, 3f))
+                val maxRatio = 2f.pow(stats.gainmapMaxLog2.coerceIn(0.5f, 4f)).coerceAtLeast(minRatio + 0.1f)
+                setRatioMin(minRatio, minRatio, minRatio)
+                setRatioMax(maxRatio, maxRatio, maxRatio)
+                setGamma(1f, 1f, 1f)
+                setEpsilonHdr(0f, 0f, 0f)
+                setEpsilonSdr(0f, 0f, 0f)
+                setDisplayRatioForFullHdr(maxRatio)
+            }
+            rotatedBitmap.gainmap = gainmap
+        }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val baseName = "R17_${captureMode.name}_${colorProfile.name}_$timestamp"
+
+        val jpegUri = saveJpeg(rotatedBitmap, "$baseName.jpg", meta, colorProfile, captureMode)
+        rotatedBitmap.recycle()
+
+        val dngUri = if (outMergedBayer != null && meta.captureResult != null) {
+            outMergedBayer.rewind()
+            saveDng(outMergedBayer, "$baseName.dng", cameraProfile, meta)
+        } else {
+            null
+        }
+
+        if (jpegUri == null) null else SavedPhotoResult(jpegUri, dngUri, stats)
+    }
+
+    private fun rgbBufferToBitmap(rgbDirect: ByteBuffer, w: Int, h: Int): Bitmap {
+        rgbDirect.rewind()
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val rowBytes = ByteArray(w * 3)
+        val rowPixels = IntArray(w)
+        for (y in 0 until h) {
+            rgbDirect.get(rowBytes)
+            var src = 0
+            for (x in 0 until w) {
+                val r = rowBytes[src++].toInt() and 0xFF
+                val g = rowBytes[src++].toInt() and 0xFF
+                val b = rowBytes[src++].toInt() and 0xFF
+                rowPixels[x] = Color.rgb(r, g, b)
+            }
+            bitmap.setPixels(rowPixels, 0, w, 0, y, w, 1)
+        }
+        return bitmap
+    }
+
+    private fun grayBufferToBitmap(grayDirect: ByteBuffer, w: Int, h: Int): Bitmap {
+        grayDirect.rewind()
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val rowBytes = ByteArray(w)
+        val rowPixels = IntArray(w)
+        for (y in 0 until h) {
+            grayDirect.get(rowBytes)
+            for (x in 0 until w) {
+                val v = rowBytes[x].toInt() and 0xFF
+                rowPixels[x] = Color.rgb(v, v, v)
+            }
+            bitmap.setPixels(rowPixels, 0, w, 0, y, w, 1)
+        }
+        return bitmap
+    }
+
+    private fun rotateBitmap(src: Bitmap, degrees: Int, mirrorHorizontal: Boolean): Bitmap {
+        if (degrees == 0 && !mirrorHorizontal) return src
+        val matrix = Matrix().apply {
+            if (degrees != 0) postRotate(degrees.toFloat())
+            if (mirrorHorizontal) postScale(-1f, 1f)
+        }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
+    private fun saveJpeg(
+        bitmap: Bitmap,
+        displayName: String,
+        meta: FrameCaptureMeta,
+        profile: ColorProfile,
+        mode: CaptureMode,
+    ): Uri? {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Redmi17Cam")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            val bytesOut = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, bytesOut)
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(bytesOut.toByteArray())
+            }
+            // Write EXIF metadata directly onto the MediaStore descriptor.
+            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                exif.setAttribute(ExifInterface.TAG_MAKE, "Redmi")
+                exif.setAttribute(ExifInterface.TAG_MODEL, "Redmi 17")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Redmi17Cam HDR+ (${mode.label}/${profile.label})")
+                exif.setAttribute(ExifInterface.TAG_F_NUMBER, "%.2f".format(Locale.US, meta.apertureFNumber))
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(meta.focalLengthMm * 100).toInt()}/100")
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta.iso.toString())
+                exif.setAttribute(
+                    ExifInterface.TAG_EXPOSURE_TIME,
+                    "%.6f".format(Locale.US, meta.exposureTimeNs / 1_000_000_000.0)
+                )
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exif.saveAttributes()
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving JPEG", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    private fun saveDng(
+        mergedBayerDirect: ByteBuffer,
+        displayName: String,
+        cameraProfile: CameraDeviceProfile,
+        meta: FrameCaptureMeta,
+    ): Uri? {
+        val result = meta.captureResult ?: return null
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Redmi17Cam")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            DngCreator(cameraProfile.characteristics, result).use { creator ->
+                val exifOrient = when (meta.rotationDeg) {
+                    90 -> ExifInterface.ORIENTATION_ROTATE_90
+                    180 -> ExifInterface.ORIENTATION_ROTATE_180
+                    270 -> ExifInterface.ORIENTATION_ROTATE_270
+                    else -> ExifInterface.ORIENTATION_NORMAL
+                }
+                creator.setOrientation(exifOrient)
+                resolver.openOutputStream(uri)?.use { out ->
+                    creator.writeByteBuffer(
+                        out,
+                        cameraProfile.rawSize,
+                        mergedBayerDirect,
+                        0L
+                    )
+                }
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving merged DNG", e)
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    companion object {
+        private const val TAG = "Redmi17Cam"
+    }
+}
