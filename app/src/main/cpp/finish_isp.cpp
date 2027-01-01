@@ -1,7 +1,10 @@
 #include "finish_isp.h"
 #include "streaming_align_merge.h"
+#include "vulkan_finish.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -14,6 +17,7 @@ namespace {
 
 constexpr int32_t kStripRows = 64;
 constexpr int32_t kHaloRows = 12;
+constexpr int32_t kDemosaicPad = 4; // Extra rows around strip for 3x3 hot-pixel + RCD demosaic
 
 inline int32_t mirrorIdx(int32_t idx, int32_t size) {
     if (size <= 1) return 0;
@@ -36,56 +40,60 @@ inline float linearToSrgb(float v) {
     return 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
 }
 
-inline float normWhiteBalancedPixel(const uint16_t* bayer,
-                                    int32_t w, int32_t h,
-                                    int32_t x, int32_t y,
-                                    const FrameMetadata& meta,
-                                    const float wbEffective[4],
-                                    const float invRange[4]) {
+inline float linearToSrgbDeriv(float v) {
+    v = std::max(0.f, v);
+    if (v <= 0.0031308f) return 12.92f;
+    return (1.055f / 2.4f) * std::pow(std::min(v, 1.f), (1.f / 2.4f) - 1.f);
+}
+
+// Bilinearly samples Camera2 STATISTICS_LENS_SHADING_CORRECTION_MAP for Bayer color c (0=R,1=G0,2=G1,3=B).
+inline float sampleLscGain(const LensShadingMap& lsc, int32_t x, int32_t y, int32_t w, int32_t h, int colorIdx) {
+    if (!lsc.valid()) return 1.f;
+    const float fx = (w > 1) ? (static_cast<float>(x) / static_cast<float>(w - 1)) * static_cast<float>(lsc.cols - 1) : 0.f;
+    const float fy = (h > 1) ? (static_cast<float>(y) / static_cast<float>(h - 1)) * static_cast<float>(lsc.rows - 1) : 0.f;
+    const int32_t x0 = std::clamp(static_cast<int32_t>(fx), 0, lsc.cols - 1);
+    const int32_t y0 = std::clamp(static_cast<int32_t>(fy), 0, lsc.rows - 1);
+    const int32_t x1 = std::min(x0 + 1, lsc.cols - 1);
+    const int32_t y1 = std::min(y0 + 1, lsc.rows - 1);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+
+    const size_t stride = static_cast<size_t>(lsc.cols) * 4u;
+    const float g00 = lsc.gains[static_cast<size_t>(y0) * stride + static_cast<size_t>(x0) * 4u + colorIdx];
+    const float g10 = lsc.gains[static_cast<size_t>(y0) * stride + static_cast<size_t>(x1) * 4u + colorIdx];
+    const float g01 = lsc.gains[static_cast<size_t>(y1) * stride + static_cast<size_t>(x0) * 4u + colorIdx];
+    const float g11 = lsc.gains[static_cast<size_t>(y1) * stride + static_cast<size_t>(x1) * 4u + colorIdx];
+    const float top = g00 + (g10 - g00) * tx;
+    const float bot = g01 + (g11 - g01) * tx;
+    return std::clamp(top + (bot - top) * ty, 0.5f, 4.0f);
+}
+
+inline float normPixelLinear(const uint16_t* bayer,
+                             int32_t w, int32_t h,
+                             int32_t x, int32_t y,
+                             const FrameMetadata& meta,
+                             const float invRange[4]) {
+    const int32_t mx = mirrorIdx(x, w);
+    const int32_t my = mirrorIdx(y, h);
+    const int siteIdx = ((my & 1) << 1) | (mx & 1);
+    const float raw = static_cast<float>(bayer[static_cast<size_t>(my) * w + mx]);
+    return std::max(0.f, (raw - meta.blackLevel[siteIdx]) * invRange[siteIdx]);
+}
+
+inline float normWhiteBalancedLscPixel(const uint16_t* bayer,
+                                       int32_t w, int32_t h,
+                                       int32_t x, int32_t y,
+                                       const FrameMetadata& meta,
+                                       const float wbEffective[4],
+                                       const float invRange[4]) {
     const int32_t mx = mirrorIdx(x, w);
     const int32_t my = mirrorIdx(y, h);
     const int siteIdx = ((my & 1) << 1) | (mx & 1);
     const int colorIdx = bayerColorIndex(meta.cfa, mx, my);
     const float raw = static_cast<float>(bayer[static_cast<size_t>(my) * w + mx]);
     const float norm = std::max(0.f, (raw - meta.blackLevel[siteIdx]) * invRange[siteIdx]);
-    return norm * wbEffective[colorIdx];
-}
-
-// Malvar-He-Cutler 5x5 linear demosaic for any CFA pattern (safe mirrored borders).
-inline void demosaicPixel(const uint16_t* bayer,
-                          int32_t w, int32_t h,
-                          int32_t x, int32_t y,
-                          const FrameMetadata& meta,
-                          const float wbEffective[4],
-                          const float invRange[4],
-                          float& outR, float& outG, float& outB) {
-    auto p = [&](int32_t dx, int32_t dy) -> float {
-        return normWhiteBalancedPixel(bayer, w, h, x + dx, y + dy, meta, wbEffective, invRange);
-    };
-
-    const int colorIdx = bayerColorIndex(meta.cfa, x, y);
-    const float c = p(0, 0);
-    const float n1 = p(0, -1), s1 = p(0, 1), l1 = p(-1, 0), r1 = p(1, 0);
-    const float n2 = p(0, -2), s2 = p(0, 2), l2 = p(-2, 0), r2 = p(2, 0);
-    const float nw = p(-1, -1), ne = p(1, -1), sw = p(-1, 1), se = p(1, 1);
-
-    const float f0 = (4.f * c + 2.f * (n1 + s1 + l1 + r1) - (n2 + s2 + l2 + r2)) * 0.125f;
-    const float f1 = (10.f * c + 8.f * (l1 + r1) - 2.f * (nw + ne + sw + se + l2 + r2) + (n2 + s2)) * 0.0625f;
-    const float f2 = (10.f * c + 8.f * (n1 + s1) - 2.f * (nw + ne + sw + se + n2 + s2) + (l2 + r2)) * 0.0625f;
-    const float f3 = (12.f * c + 4.f * (nw + ne + sw + se) - 3.f * (n2 + s2 + l2 + r2)) * 0.0625f;
-
-    if (colorIdx == 0) {
-        outR = c; outG = f0; outB = f3;
-    } else if (colorIdx == 1) {
-        outR = f1; outG = c; outB = f2;
-    } else if (colorIdx == 2) {
-        outR = f2; outG = c; outB = f1;
-    } else {
-        outR = f3; outG = f0; outB = c;
-    }
-    outR = std::max(0.f, outR);
-    outG = std::max(0.f, outG);
-    outB = std::max(0.f, outB);
+    const float lsc = sampleLscGain(meta.lsc, mx, my, w, h, colorIdx);
+    return norm * lsc * wbEffective[colorIdx];
 }
 
 inline void rgbToYuv(float r, float g, float b, float& y, float& u, float& v) {
@@ -103,7 +111,6 @@ inline void yuvToRgb(float y, float u, float v, float& r, float& g, float& b) {
 // Smooth perceptual YCbCr skin-tone detector calibrated across diverse skin tones
 // (South Asian, fair, olive, and deep tones). Returns [0, 1].
 inline float estimateSkinMask(float yS, float uS, float vS) {
-    // Typical skin sits around Cb/U in [-0.14, -0.015], Cr/V in [0.025, 0.17].
     const float uCenter = -0.068f;
     const float vCenter =  0.088f;
     const float du = (uS - uCenter) / 0.065f;
@@ -111,7 +118,6 @@ inline float estimateSkinMask(float yS, float uS, float vS) {
     const float chromaDist2 = du * du + dv * dv;
     if (chromaDist2 >= 2.2f) return 0.f;
     const float chromaWeight = std::exp(-chromaDist2 * 1.15f);
-    // Avoid dark shadow noise and blown-out white walls.
     const float lumaWeight = clamp01((yS - 0.18f) / 0.12f) * clamp01((0.90f - yS) / 0.14f);
     return clamp01(chromaWeight * lumaWeight);
 }
@@ -176,7 +182,6 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
     sortedLuma.reserve(n);
     double sumLogLuma = 0.0;
 
-    // Accumulate near-neutral mid-bright pixels for gentle illuminant AWB guard.
     double neutR = 0.0, neutG = 0.0, neutB = 0.0;
     int64_t neutCount = 0;
 
@@ -188,7 +193,7 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             int gCnt = 0;
             for (int32_t dy = 0; dy < 2; ++dy) {
                 for (int32_t dx = 0; dx < 2; ++dx) {
-                    const float v = normWhiteBalancedPixel(
+                    const float v = normWhiteBalancedLscPixel(
                         bayer, meta.width, meta.height, sx + dx, sy + dy,
                         meta, wbEffective, invRange);
                     const int c = bayerColorIndex(meta.cfa, sx + dx, sy + dy);
@@ -207,7 +212,6 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                 const float maxC = std::max({linR, linG, linB});
                 const float minC = std::min({linR, linG, linB});
                 const float chroma = (maxC - minC) / std::max(1e-4f, maxC);
-                // Strictly low-chroma pixels only (ignores blue nets, sunsets, grass, skin).
                 if (chroma < 0.22f) {
                     neutR += linR;
                     neutG += linG;
@@ -230,20 +234,16 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
     const float pWhite = sortedLuma[static_cast<size_t>(0.992f * (n - 1))];
 
     if (pWhite - pBlack > 0.12f) {
-        // Remove up to 82% of excess flare/haze floor for rich deep blacks without crushing to dead 0.
         const float excess = std::max(0.f, pBlack - params.blackFloorTarget);
         ts.blackAnchor = std::min(excess * 0.82f, 0.075f);
         ts.whiteScale = 1.f / std::max(0.5f, 1.f - ts.blackAnchor);
 
-        // Apply gentle neutral-anchor AWB nudge (max +-7%) only when real scene contrast &
-        // sufficient neutral pixels exist (preserves sunsets, landscapes, and synthetic tests!).
         if (neutCount >= static_cast<int64_t>(n / 12) && neutG > 1e-3) {
             const float avgR = static_cast<float>(neutR / neutCount);
             const float avgG = static_cast<float>(neutG / neutCount);
             const float avgB = static_cast<float>(neutB / neutCount);
             const float rawNudgeR = std::clamp(avgG / std::max(1e-4f, avgR), 0.90f, 1.12f);
             const float rawNudgeB = std::clamp(avgG / std::max(1e-4f, avgB), 0.88f, 1.08f);
-            // Blend 60% toward neutral so warm/cool ambience feels natural, never sterile.
             ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * 0.60f, 0.93f, 1.07f);
             ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * 0.60f, 0.92f, 1.06f);
         }
@@ -313,6 +313,11 @@ inline float applyRichContrastCurve(float srgbVal, float strength) {
     return clamp01(v + (s - v) * blend);
 }
 
+VulkanYuvBackend& sharedVulkanBackend() {
+    static VulkanYuvBackend backend;
+    return backend;
+}
+
 } // namespace
 
 bool runFinishIsp(const uint16_t* mergedBayer,
@@ -323,15 +328,22 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                   uint8_t* outGainmapOrNull,
                   int32_t gainmapWidth,
                   int32_t gainmapHeight,
-                  BurstStats& stats) {
+                  BurstStats& stats,
+                  const Lut3D* lutOrNull) {
     if (!mergedBayer || !outRgbInterleaved || meta.width < 16 || meta.height < 16) {
         return false;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
     const ProfileParams params = getProfileParams(profile, mode, meta.iso, meta.isFront);
+    const NoiseModel noise = effectiveNoiseModel(meta);
     const int32_t w = meta.width;
     const int32_t h = meta.height;
+
+    stats.lscApplied = meta.lsc.valid();
+    stats.noiseProfileFromHal = noise.fromHal;
+    stats.hotPixelsFixed = 0;
+    stats.usedVulkanGpu = false;
 
     float invRange[4];
     for (int i = 0; i < 4; ++i) {
@@ -345,16 +357,31 @@ bool runFinishIsp(const uint16_t* mergedBayer,
         meta.wbGains[3] * params.wbBiasB,
     };
 
+    // Average linear shot/read noise coefficients weighted by luminance.
+    const float sLumaLin = 0.2126f * noise.s[0] + 0.3576f * noise.s[1] + 0.3576f * noise.s[2] + 0.0722f * noise.s[3];
+    const float oLumaLin = 0.2126f * noise.o[0] + 0.3576f * noise.o[1] + 0.3576f * noise.o[2] + 0.0722f * noise.o[3];
+    const float effMergedFrames = std::max(1.f, 1.f + stats.avgTileWeight * static_cast<float>(std::max(0, stats.framesAccepted - 1)));
+    const float mergedNoiseFactor = 1.f / std::sqrt(effMergedFrames);
+
     const ToneStats ts = buildToneStatsAndGainMap(mergedBayer, meta, wbEffective, invRange, params);
 
     const int32_t maxBufH = kStripRows + 2 * kHaloRows;
+    const int32_t maxPadH = maxBufH + 2 * kDemosaicPad;
     const bool wantGainmap = (outGainmapOrNull != nullptr && gainmapWidth > 0 && gainmapHeight > 0);
     std::vector<float> gmLog2;
     if (wantGainmap) {
         gmLog2.assign(static_cast<size_t>(gainmapWidth) * gainmapHeight, 0.f);
     }
 
-    const float invSigma2 = 1.f / (2.f * params.chromaDenoiseSigma * params.chromaDenoiseSigma);
+    const bool canTryVulkan = meta.useGpuFinish && w >= 64 && params.chromaDenoisePasses > 0;
+    VulkanYuvBackend* vkBackend = canTryVulkan ? &sharedVulkanBackend() : nullptr;
+    if (vkBackend && !vkBackend->isAvailable()) {
+        vkBackend = nullptr;
+    }
+    std::atomic<bool> anyVulkanUsed{false};
+    std::atomic<int32_t> totalHotPixelsFixed{0};
+
+    const float invChromaSigma2 = 1.f / (2.f * params.chromaDenoiseSigma * params.chromaDenoiseSigma);
     const float scaleGx = static_cast<float>(ts.gw - 1) / static_cast<float>(std::max(1, w - 1));
     const float scaleGy = static_cast<float>(ts.gh - 1) / static_cast<float>(std::max(1, h - 1));
 
@@ -362,12 +389,22 @@ bool runFinishIsp(const uint16_t* mergedBayer,
     const int32_t numThreads = std::min(workerThreadCount(), std::max(1, totalStrips));
 
     auto processStrips = [&](int32_t threadId) {
+        std::vector<float> wbStrip(static_cast<size_t>(w) * maxPadH);
+        std::vector<float> greenStrip(static_cast<size_t>(w) * maxPadH);
         std::vector<float> yuvStrip(static_cast<size_t>(w) * maxBufH * 3);
         std::vector<float> yuvTmp(static_cast<size_t>(w) * maxBufH * 3);
+        std::vector<float> sigmaYStrip(static_cast<size_t>(w) * maxBufH);
         std::vector<float> lumaStrip(static_cast<size_t>(w) * maxBufH);
         std::vector<float> smallBlur(static_cast<size_t>(w) * maxBufH);
         std::vector<float> largeBlur(static_cast<size_t>(w) * maxBufH);
         std::vector<float> scratch(static_cast<size_t>(w) * maxBufH);
+
+        auto wbAt = [&](int32_t py, int32_t x) -> float {
+            return wbStrip[static_cast<size_t>(py) * w + std::clamp(x, 0, w - 1)];
+        };
+        auto gAt = [&](int32_t py, int32_t x) -> float {
+            return greenStrip[static_cast<size_t>(py) * w + std::clamp(x, 0, w - 1)];
+        };
 
         auto boxBlurH = [&](const float* src, float* dst, int32_t r, int32_t bufH) {
             const float inv = 1.f / static_cast<float>(2 * r + 1);
@@ -397,21 +434,161 @@ bool runFinishIsp(const uint16_t* mergedBayer,
             }
         };
 
+        int32_t localHotFixed = 0;
+
         for (int32_t stripIdx = threadId; stripIdx < totalStrips; stripIdx += numThreads) {
             const int32_t stripY0 = stripIdx * kStripRows;
             const int32_t stripY1 = std::min(h, stripY0 + kStripRows);
             const int32_t bufY0 = stripY0 - kHaloRows;
             const int32_t bufH = (stripY1 - stripY0) + 2 * kHaloRows;
+            const int32_t padY0 = bufY0 - kDemosaicPad;
+            const int32_t padH = bufH + 2 * kDemosaicPad;
 
-            // 1. Demosaic -> CCM -> Neutral-anchor AWB nudge -> Black anchor -> Tone map -> sRGB -> Contrast.
+            // 1a. Prepare hot-pixel-suppressed, LSC-corrected, white-balanced Bayer strip.
+            for (int32_t py = 0; py < padH; ++py) {
+                const int32_t gy = mirrorIdx(padY0 + py, h);
+                const bool inCountRegion = (padY0 + py >= stripY0 && padY0 + py < stripY1);
+                float* dst = wbStrip.data() + static_cast<size_t>(py) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    const int colorIdx = bayerColorIndex(meta.cfa, x, gy);
+                    float norm = normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange);
+
+                    // 3x3 Bayer same-color hot-pixel outlier suppression (never clips real edges/stripes).
+                    if (x >= 2 && x < w - 2 && gy >= 2 && gy < h - 2) {
+                        std::array<float, 8> nb = {
+                            normPixelLinear(mergedBayer, w, h, x - 2, gy - 2, meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x,     gy - 2, meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x + 2, gy - 2, meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x - 2, gy,     meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x + 2, gy,     meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x - 2, gy + 2, meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x,     gy + 2, meta, invRange),
+                            normPixelLinear(mergedBayer, w, h, x + 2, gy + 2, meta, invRange),
+                        };
+                        float minN = nb[0], maxN = nb[0];
+                        for (int i = 1; i < 8; ++i) {
+                            minN = std::min(minN, nb[i]);
+                            maxN = std::max(maxN, nb[i]);
+                        }
+                        if (norm > maxN || norm < minN) {
+                            std::nth_element(nb.begin(), nb.begin() + 4, nb.end());
+                            const float med = nb[4];
+                            const float sig = std::sqrt(std::max(noise.o[colorIdx], noise.s[colorIdx] * med + noise.o[colorIdx]));
+                            if (std::abs(norm - med) > std::max(0.06f, 4.5f * sig)) {
+                                norm = med;
+                                if (inCountRegion) ++localHotFixed;
+                            }
+                        }
+                    }
+
+                    const float lsc = sampleLscGain(meta.lsc, x, gy, w, h, colorIdx);
+                    dst[x] = norm * lsc * wbEffective[colorIdx];
+                }
+            }
+
+            // 1b. RCD (Ratio Corrected Demosaicing) — Pass A: edge-directed green channel.
+            for (int32_t py = 1; py < padH - 1; ++py) {
+                const int32_t gy = mirrorIdx(padY0 + py, h);
+                const int32_t pyM1 = std::max(0, py - 1);
+                const int32_t pyP1 = std::min(padH - 1, py + 1);
+                const int32_t pyM2 = std::max(0, py - 2);
+                const int32_t pyP2 = std::min(padH - 1, py + 2);
+                float* gRow = greenStrip.data() + static_cast<size_t>(py) * w;
+
+                for (int32_t x = 0; x < w; ++x) {
+                    const int colorIdx = bayerColorIndex(meta.cfa, x, gy);
+                    const float c = wbAt(py, x);
+                    if (colorIdx == 1 || colorIdx == 2) {
+                        gRow[x] = c;
+                        continue;
+                    }
+
+                    const int32_t xm1 = mirrorIdx(x - 1, w);
+                    const int32_t xp1 = mirrorIdx(x + 1, w);
+                    const int32_t xm2 = mirrorIdx(x - 2, w);
+                    const int32_t xp2 = mirrorIdx(x + 2, w);
+
+                    const float l1 = wbAt(py, xm1), r1 = wbAt(py, xp1);
+                    const float n1 = wbAt(pyM1, x), s1 = wbAt(pyP1, x);
+                    const float l2 = wbAt(py, xm2), r2 = wbAt(py, xp2);
+                    const float n2 = wbAt(pyM2, x), s2 = wbAt(pyP2, x);
+
+                    // Low-pass + second-difference directional gradients (suppresses zipper on stripes!).
+                    const float gradH = std::abs(l1 - r1) + std::abs(2.f * c - l2 - r2)
+                                      + 0.5f * (std::abs(wbAt(pyM1, xm1) - wbAt(pyM1, xp1))
+                                              + std::abs(wbAt(pyP1, xm1) - wbAt(pyP1, xp1)));
+                    const float gradV = std::abs(n1 - s1) + std::abs(2.f * c - n2 - s2)
+                                      + 0.5f * (std::abs(wbAt(pyM1, xm1) - wbAt(pyP1, xm1))
+                                              + std::abs(wbAt(pyM1, xp1) - wbAt(pyP1, xp1)));
+
+                    // Ratio-corrected directional green estimates (clamped softly to prevent ringing).
+                    const float gH = std::clamp(0.5f * (l1 + r1) + 0.25f * (2.f * c - l2 - r2),
+                                                std::max(0.f, std::min(l1, r1) - 0.15f * std::abs(l1 - r1)),
+                                                std::max(l1, r1) + 0.15f * std::abs(l1 - r1) + 1e-4f);
+                    const float gV = std::clamp(0.5f * (n1 + s1) + 0.25f * (2.f * c - n2 - s2),
+                                                std::max(0.f, std::min(n1, s1) - 0.15f * std::abs(n1 - s1)),
+                                                std::max(n1, s1) + 0.15f * std::abs(n1 - s1) + 1e-4f);
+
+                    // Strong squared-gradient weighting picks the true edge orientation cleanly.
+                    const float wH = gradV * gradV + 1e-8f;
+                    const float wV = gradH * gradH + 1e-8f;
+                    gRow[x] = std::max(0.f, (wH * gH + wV * gV) / (wH + wV));
+                }
+            }
+
+            // 1c. RCD Pass B (color-difference R/B interpolation) -> CCM -> AWB nudge -> Tone map -> sRGB -> Contrast.
             for (int32_t ly = 0; ly < bufH; ++ly) {
+                const int32_t py = ly + kDemosaicPad;
                 const int32_t gy = mirrorIdx(bufY0 + ly, h);
                 float* rowYuv = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
+                float* rowSig = sigmaYStrip.data() + static_cast<size_t>(ly) * w;
                 const float fgy = static_cast<float>(gy) * scaleGy;
 
                 for (int32_t x = 0; x < w; ++x) {
-                    float rCam = 0.f, gCam = 0.f, bCam = 0.f;
-                    demosaicPixel(mergedBayer, w, h, x, gy, meta, wbEffective, invRange, rCam, gCam, bCam);
+                    const int colorIdx = bayerColorIndex(meta.cfa, x, gy);
+                    const float gCam = gAt(py, x);
+                    const int32_t xm1 = mirrorIdx(x - 1, w);
+                    const int32_t xp1 = mirrorIdx(x + 1, w);
+
+                    float rCam = 0.f, bCam = 0.f;
+                    if (colorIdx == 0) {
+                        rCam = wbAt(py, x);
+                        const float nw = wbAt(py - 1, xm1), gNW = gAt(py - 1, xm1);
+                        const float ne = wbAt(py - 1, xp1), gNE = gAt(py - 1, xp1);
+                        const float sw = wbAt(py + 1, xm1), gSW = gAt(py + 1, xm1);
+                        const float se = wbAt(py + 1, xp1), gSE = gAt(py + 1, xp1);
+                        const float dNW = std::abs(nw - se) + std::abs((nw - gNW) - (se - gSE));
+                        const float dNE = std::abs(ne - sw) + std::abs((ne - gNE) - (sw - gSW));
+                        const float wNW = dNE * dNE + 1e-8f;
+                        const float wNE = dNW * dNW + 1e-8f;
+                        const float cNW = 0.5f * ((nw - gNW) + (se - gSE));
+                        const float cNE = 0.5f * ((ne - gNE) + (sw - gSW));
+                        bCam = std::max(0.f, gCam + (wNW * cNW + wNE * cNE) / (wNW + wNE));
+                    } else if (colorIdx == 3) {
+                        bCam = wbAt(py, x);
+                        const float nw = wbAt(py - 1, xm1), gNW = gAt(py - 1, xm1);
+                        const float ne = wbAt(py - 1, xp1), gNE = gAt(py - 1, xp1);
+                        const float sw = wbAt(py + 1, xm1), gSW = gAt(py + 1, xm1);
+                        const float se = wbAt(py + 1, xp1), gSE = gAt(py + 1, xp1);
+                        const float dNW = std::abs(nw - se) + std::abs((nw - gNW) - (se - gSE));
+                        const float dNE = std::abs(ne - sw) + std::abs((ne - gNE) - (sw - gSW));
+                        const float wNW = dNE * dNE + 1e-8f;
+                        const float wNE = dNW * dNW + 1e-8f;
+                        const float cNW = 0.5f * ((nw - gNW) + (se - gSE));
+                        const float cNE = 0.5f * ((ne - gNE) + (sw - gSW));
+                        rCam = std::max(0.f, gCam + (wNW * cNW + wNE * cNE) / (wNW + wNE));
+                    } else {
+                        const int horizColor = bayerColorIndex(meta.cfa, xp1, gy);
+                        const float hDiff = 0.5f * ((wbAt(py, xm1) - gAt(py, xm1)) + (wbAt(py, xp1) - gAt(py, xp1)));
+                        const float vDiff = 0.5f * ((wbAt(py - 1, x) - gAt(py - 1, x)) + (wbAt(py + 1, x) - gAt(py + 1, x)));
+                        if (horizColor == 0) {
+                            rCam = std::max(0.f, gCam + hDiff);
+                            bCam = std::max(0.f, gCam + vDiff);
+                        } else {
+                            rCam = std::max(0.f, gCam + vDiff);
+                            bCam = std::max(0.f, gCam + hDiff);
+                        }
+                    }
 
                     const float rLinRaw = (meta.ccm[0] * rCam + meta.ccm[1] * gCam + meta.ccm[2] * bCam) * ts.wbNudgeR;
                     const float gLinRaw = (meta.ccm[3] * rCam + meta.ccm[4] * gCam + meta.ccm[5] * bCam);
@@ -426,7 +603,6 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float gHdr = gLin * localGain;
                     const float bHdr = bLin * localGain;
 
-                    // Filmic highlight roll-off with gentle highlight desaturation (prevents clipped sky cyan/yellow).
                     const float maxCh = std::max({rHdr, gHdr, bHdr});
                     float rSdr = rHdr, gSdr = gHdr, bSdr = bHdr;
                     if (maxCh > params.highlightKnee) {
@@ -453,6 +629,14 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         }
                     }
 
+                    // Propagate linear Camera2 SENSOR_NOISE_PROFILE variance -> perceptual sRGB luma sigma.
+                    const float yLinEst = clamp01(0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin);
+                    const float ySdrEst = clamp01(0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr);
+                    const float lscY = sampleLscGain(meta.lsc, x, gy, w, h, 1);
+                    const float stdLin = std::sqrt(std::max(oLumaLin, sLumaLin * yLinEst + oLumaLin)) * mergedNoiseFactor;
+                    const float sigmaSrgb = stdLin * localGain * lscY * linearToSrgbDeriv(ySdrEst) * 1.15f;
+                    rowSig[x] = std::clamp(sigmaSrgb, 0.004f, 0.14f);
+
                     float r = applyRichContrastCurve(linearToSrgb(rSdr), params.contrastStrength);
                     float g = applyRichContrastCurve(linearToSrgb(gSdr), params.contrastStrength);
                     float b = applyRichContrastCurve(linearToSrgb(bSdr), params.contrastStrength);
@@ -465,44 +649,83 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 }
             }
 
-            // 2. Edge-preserving perceptual YUV chroma bilateral denoise.
-            for (int pass = 0; pass < params.chromaDenoisePasses; ++pass) {
-                const float* src = yuvStrip.data();
-                float* dst = yuvTmp.data();
-                std::memcpy(dst, src, static_cast<size_t>(w) * bufH * 3 * sizeof(float));
-
-                const int32_t radius = (pass == 0) ? 2 : 3;
-                const int32_t step = (pass == 0) ? 1 : 2;
-                for (int32_t ly = radius; ly < bufH - radius; ++ly) {
-                    const float* rowC = src + static_cast<size_t>(ly) * w * 3;
-                    float* outC = dst + static_cast<size_t>(ly) * w * 3;
-                    for (int32_t x = 0; x < w; ++x) {
-                        const float cy = rowC[x * 3 + 0];
-                        const float cu = rowC[x * 3 + 1];
-                        const float cv = rowC[x * 3 + 2];
-
-                        float wSum = 1.f;
-                        float uSum = cu;
-                        float vSum = cv;
-                        for (int32_t dy = -radius; dy <= radius; dy += step) {
-                            const float* rowN = src + static_cast<size_t>(ly + dy) * w * 3;
-                            for (int32_t dx = -radius; dx <= radius; dx += step) {
-                                if (dx == 0 && dy == 0) continue;
-                                const int32_t nx = std::clamp(x + dx, 0, w - 1);
-                                const float dY = rowN[nx * 3 + 0] - cy;
-                                const float dU = rowN[nx * 3 + 1] - cu;
-                                const float dV = rowN[nx * 3 + 2] - cv;
-                                const float wt = std::exp(-(dY * dY * 2.2f + (dU * dU + dV * dV) * 3.0f) * invSigma2);
-                                wSum += wt;
-                                uSum += rowN[nx * 3 + 1] * wt;
-                                vSum += rowN[nx * 3 + 2] * wt;
-                            }
-                        }
-                        outC[x * 3 + 1] = uSum / wSum;
-                        outC[x * 3 + 2] = vSum / wSum;
-                    }
+            // 2. Perceptual YUV chroma bilateral + noise-model-driven 5x5 edge-aware luma bilateral denoise.
+            //    Runs on ARM Mali-G52 Vulkan compute when available, or identical CPU fallback otherwise.
+            bool gpuDone = false;
+            if (vkBackend) {
+                gpuDone = vkBackend->processStrip(
+                    yuvStrip.data(),
+                    sigmaYStrip.data(),
+                    w,
+                    bufH,
+                    params.chromaDenoisePasses,
+                    params.chromaDenoiseSigma,
+                    params.lumaDenoiseStrength);
+                if (gpuDone) {
+                    anyVulkanUsed.store(true, std::memory_order_relaxed);
                 }
-                yuvStrip.swap(yuvTmp);
+            }
+
+            if (!gpuDone) {
+                for (int pass = 0; pass < params.chromaDenoisePasses; ++pass) {
+                    const float* src = yuvStrip.data();
+                    float* dst = yuvTmp.data();
+                    std::memcpy(dst, src, static_cast<size_t>(w) * bufH * 3 * sizeof(float));
+
+                    const int32_t radius = (pass == 0) ? 2 : 3;
+                    const int32_t step = (pass == 0) ? 1 : 2;
+                    const bool doLuma = (pass == 0 && params.lumaDenoiseStrength > 0.01f);
+
+                    for (int32_t ly = radius; ly < bufH - radius; ++ly) {
+                        const float* rowC = src + static_cast<size_t>(ly) * w * 3;
+                        const float* sigRow = sigmaYStrip.data() + static_cast<size_t>(ly) * w;
+                        float* outC = dst + static_cast<size_t>(ly) * w * 3;
+                        for (int32_t x = 0; x < w; ++x) {
+                            const float cy = rowC[x * 3 + 0];
+                            const float cu = rowC[x * 3 + 1];
+                            const float cv = rowC[x * 3 + 2];
+
+                            const float sigY = std::max(0.004f, sigRow[x] * params.lumaDenoiseStrength);
+                            const float invLuma2 = 0.5f / (sigY * sigY);
+
+                            float wCSum = 1.f;
+                            float uSum = cu;
+                            float vSum = cv;
+                            float wYSum = 1.f;
+                            float ySum = cy;
+
+                            for (int32_t dy = -radius; dy <= radius; dy += step) {
+                                const float* rowN = src + static_cast<size_t>(ly + dy) * w * 3;
+                                for (int32_t dx = -radius; dx <= radius; dx += step) {
+                                    if (dx == 0 && dy == 0) continue;
+                                    const int32_t nx = std::clamp(x + dx, 0, w - 1);
+                                    const float dY = rowN[nx * 3 + 0] - cy;
+                                    const float dU = rowN[nx * 3 + 1] - cu;
+                                    const float dV = rowN[nx * 3 + 2] - cv;
+                                    const float dC2 = dU * dU + dV * dV;
+
+                                    const float wC = std::exp(-(dY * dY * 2.2f + dC2 * 3.0f) * invChromaSigma2);
+                                    wCSum += wC;
+                                    uSum += rowN[nx * 3 + 1] * wC;
+                                    vSum += rowN[nx * 3 + 2] * wC;
+
+                                    if (doLuma) {
+                                        const float spatial = std::exp(-static_cast<float>(dx * dx + dy * dy) * 0.14f);
+                                        const float wY = spatial * std::exp(-(dY * dY * 1.15f + dC2 * 0.8f) * invLuma2);
+                                        wYSum += wY;
+                                        ySum += rowN[nx * 3 + 0] * wY;
+                                    }
+                                }
+                            }
+                            if (doLuma) {
+                                outC[x * 3 + 0] = ySum / wYSum;
+                            }
+                            outC[x * 3 + 1] = uSum / wCSum;
+                            outC[x * 3 + 2] = vSum / wCSum;
+                        }
+                    }
+                    yuvStrip.swap(yuvTmp);
+                }
             }
 
             // 3. Selective vibrance, saturation, and skin-tone-aware natural glow.
@@ -516,7 +739,6 @@ bool runFinishIsp(const uint16_t* mergedBayer,
 
                     const float skinMask = estimateSkinMask(yS, uS, vS);
                     const float chromaMag = std::sqrt(uS * uS + vS * vS);
-                    // Less aggressive vibrance on skin so faces stay natural while skies/trees pop!
                     const float vibBoost = 1.f + params.vibrance * clamp01(1.f - chromaMag * 3.2f) * (1.f - 0.65f * skinMask);
                     const float satMul = (1.f + (params.saturation - 1.f) * (1.f - 0.45f * skinMask)) * vibBoost;
                     uS *= satMul;
@@ -539,8 +761,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
             boxBlurH(lumaStrip.data(), scratch.data(), 4, bufH);
             boxBlurV(scratch.data(), largeBlur.data(), 4, bufH);
 
-            // 5. Write interior rows with skin-aware sharpening protection (keeps eyes/hair/mesh razor sharp,
-            //    never exaggerates skin pores or noise on selfies/portraits!).
+            // 5. Write interior rows with skin-aware sharpening protection + optional 17^3 3D LUT hook.
             for (int32_t y = stripY0; y < stripY1; ++y) {
                 const int32_t ly = (y - stripY0) + kHaloRows;
                 const float* row = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
@@ -559,7 +780,6 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float mid = std::clamp(y0 - blurL[x], -0.14f, 0.14f);
                     const float shadowGate = clamp01((y0 - 0.03f) / 0.12f);
 
-                    // Strong edges (eyes, lashes, eyebrows, hair, foliage) bypass skin softening cleanly.
                     const float edgeBypass = clamp01((std::abs(fine) - 0.035f) / 0.045f);
                     const float skinSoft = 1.f - skinMask * (1.f - edgeBypass) * (1.f - params.skinSharpenFactor);
                     const float claritySoft = 1.f - skinMask * 0.55f;
@@ -570,11 +790,23 @@ bool runFinishIsp(const uint16_t* mergedBayer,
 
                     float r = 0.f, g = 0.f, b = 0.f;
                     yuvToRgb(yEnh, uS, vS, r, g, b);
-                    out[x * 3 + 0] = static_cast<uint8_t>(std::lround(clamp01(r) * 255.f));
-                    out[x * 3 + 1] = static_cast<uint8_t>(std::lround(clamp01(g) * 255.f));
-                    out[x * 3 + 2] = static_cast<uint8_t>(std::lround(clamp01(b) * 255.f));
+                    r = clamp01(r);
+                    g = clamp01(g);
+                    b = clamp01(b);
+
+                    if (lutOrNull && lutOrNull->enabled) {
+                        lutOrNull->apply(r, g, b);
+                    }
+
+                    out[x * 3 + 0] = static_cast<uint8_t>(std::lround(r * 255.f));
+                    out[x * 3 + 1] = static_cast<uint8_t>(std::lround(g * 255.f));
+                    out[x * 3 + 2] = static_cast<uint8_t>(std::lround(b * 255.f));
                 }
             }
+        }
+
+        if (localHotFixed > 0) {
+            totalHotPixelsFixed.fetch_add(localHotFixed, std::memory_order_relaxed);
         }
     };
 
@@ -591,6 +823,13 @@ bool runFinishIsp(const uint16_t* mergedBayer,
             worker.join();
         }
     }
+
+    if (vkBackend) {
+        vkBackend->releaseTransientBuffers();
+    }
+
+    stats.hotPixelsFixed = totalHotPixelsFixed.load(std::memory_order_relaxed);
+    stats.usedVulkanGpu = anyVulkanUsed.load(std::memory_order_relaxed);
 
     if (wantGainmap) {
         float minLog = 0.f;

@@ -142,17 +142,153 @@ inline int32_t medianOf9(std::array<int32_t, 9>& vals, int count) {
     return vals[count / 2];
 }
 
-// Per-pixel tile contribution accumulator helper.
-// Returns true if (x + o.x, y + o.y) is inside image bounds (NEVER clamps edge streaks!).
-inline bool sampleShiftedPixel(const uint16_t* altPtr, int32_t w, int32_t h,
-                               int32_t x, int32_t y, Offset2i o, uint16_t& outVal) {
-    const int32_t ax = x + o.x;
-    const int32_t ay = y + o.y;
-    if (ax < 0 || ax >= w || ay < 0 || ay >= h) {
-        return false;
+// Orthonormal 8x8 2D DCT basis matrix (precomputed once, thread-safe read-only).
+struct Dct8Basis {
+    float c[8][8]{};
+    Dct8Basis() {
+        const float s0 = 1.f / std::sqrt(8.f);
+        const float sk = std::sqrt(2.f / 8.f);
+        for (int k = 0; k < 8; ++k) {
+            const float scale = (k == 0) ? s0 : sk;
+            for (int n = 0; n < 8; ++n) {
+                c[k][n] = scale * std::cos(static_cast<float>(kPi) * (2.f * n + 1.f) * k / 16.f);
+            }
+        }
     }
-    outVal = altPtr[static_cast<size_t>(ay) * w + ax];
-    return true;
+};
+
+const Dct8Basis& dctBasis() {
+    static const Dct8Basis basis;
+    return basis;
+}
+
+inline void dct8x8Forward(const float in[8][8], float out[8][8]) {
+    const auto& B = dctBasis().c;
+    float tmp[8][8];
+    for (int y = 0; y < 8; ++y) {
+        for (int u = 0; u < 8; ++u) {
+            float s = 0.f;
+            for (int x = 0; x < 8; ++x) s += in[y][x] * B[u][x];
+            tmp[y][u] = s;
+        }
+    }
+    for (int v = 0; v < 8; ++v) {
+        for (int u = 0; u < 8; ++u) {
+            float s = 0.f;
+            for (int y = 0; y < 8; ++y) s += B[v][y] * tmp[y][u];
+            out[v][u] = s;
+        }
+    }
+}
+
+inline void dct8x8Inverse(const float in[8][8], float out[8][8]) {
+    const auto& B = dctBasis().c;
+    float tmp[8][8];
+    for (int v = 0; v < 8; ++v) {
+        for (int x = 0; x < 8; ++x) {
+            float s = 0.f;
+            for (int u = 0; u < 8; ++u) s += in[v][u] * B[u][x];
+            tmp[v][x] = s;
+        }
+    }
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            float s = 0.f;
+            for (int v = 0; v < 8; ++v) s += B[v][y] * tmp[v][x];
+            out[y][x] = s;
+        }
+    }
+}
+
+// Performs noise-model-driven 2D DCT Wiener shrinkage on one 32x32 Bayer tile
+// (split into four 8x8 same-color blocks per CFA channel = 16 tiny stack blocks).
+// Note: preserves pure multi-frame linear fusion (NO single-frame ref shrinkage so DNGs stay pure!).
+void wienerBlendTile32(const uint16_t* refPtr,
+                       const uint16_t* altPtr,
+                       int32_t w, int32_t h,
+                       int32_t tileX0, int32_t tileY0,
+                       Offset2i off,
+                       const FrameMetadata& meta,
+                       const NoiseModel& noise,
+                       float wienerC,
+                       uint16_t outTile[32][32]) {
+    const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
+    float refBlk[8][8], altBlk[8][8], refDct[8][8], altDct[8][8], outBlk[8][8];
+
+    for (int cy = 0; cy < 2; ++cy) {
+        for (int cx = 0; cx < 2; ++cx) {
+            const int siteIdx = (cy << 1) | cx;
+            const int colorIdx = bayerColorIndex(meta.cfa, tileX0 + cx, tileY0 + cy);
+            const float black = meta.blackLevel[siteIdx];
+            const float range = std::max(1.f, meta.whiteLevel - black);
+            const float sCoef = noise.s[colorIdx];
+            const float oCoef = noise.o[colorIdx];
+
+            // Each 32x32 tile has 16x16 samples of each Bayer color -> four 8x8 blocks.
+            for (int qy = 0; qy < 2; ++qy) {
+                for (int qx = 0; qx < 2; ++qx) {
+                    const int baseLx = qx * 16 + cx;
+                    const int baseLy = qy * 16 + cy;
+                    float sumVal = 0.f;
+                    for (int by = 0; by < 8; ++by) {
+                        const int gy = tileY0 + baseLy + by * 2;
+                        const int ay = gy + off.y;
+                        const bool rowOk = (gy >= 0 && gy < h && ay >= 0 && ay < h);
+                        for (int bx = 0; bx < 8; ++bx) {
+                            const int gx = tileX0 + baseLx + bx * 2;
+                            const int ax = gx + off.x;
+                            const float rv = (gx >= 0 && gx < w && gy >= 0 && gy < h)
+                                ? static_cast<float>(refPtr[static_cast<size_t>(gy) * w + gx])
+                                : 0.f;
+                            const float av = (rowOk && ax >= 0 && ax < w)
+                                ? static_cast<float>(altPtr[static_cast<size_t>(ay) * w + ax])
+                                : rv;
+                            refBlk[by][bx] = rv;
+                            altBlk[by][bx] = av;
+                            sumVal += rv;
+                        }
+                    }
+
+                    const float meanNorm = std::clamp((sumVal / 64.f - black) / range, 0.f, 1.f);
+                    const float varNorm = std::max(oCoef, sCoef * meanNorm + oCoef);
+                    const float varDct = std::max(1.f, varNorm * range * range);
+                    const float denomBase = cScale * varDct;
+
+                    dct8x8Forward(refBlk, refDct);
+                    dct8x8Forward(altBlk, altDct);
+
+                    // Shrink high-frequency differences gently when noise-like; preserve ref when edge/motion-like.
+                    for (int v = 0; v < 8; ++v) {
+                        for (int u = 0; u < 8; ++u) {
+                            if (u == 0 && v == 0) {
+                                // Keep DC blend safe against slight global brightness shifts.
+                                const float d0 = altDct[0][0] - refDct[0][0];
+                                const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 4.f);
+                                altDct[0][0] = altDct[0][0] + w0 * (refDct[0][0] - altDct[0][0]);
+                                continue;
+                            }
+                            const float d = altDct[v][u] - refDct[v][u];
+                            const float d2 = d * d;
+                            // Orthonormal Wiener shrinkage: w->0 for noise (merge alt), w->1 for edge/ghost (keep ref).
+                            const float wShrink = d2 / (d2 + denomBase);
+                            altDct[v][u] = altDct[v][u] + wShrink * (refDct[v][u] - altDct[v][u]);
+                        }
+                    }
+
+                    dct8x8Inverse(altDct, outBlk);
+
+                    for (int by = 0; by < 8; ++by) {
+                        const int ly = baseLy + by * 2;
+                        for (int bx = 0; bx < 8; ++bx) {
+                            const int lx = baseLx + bx * 2;
+                            outTile[ly][lx] = static_cast<uint16_t>(
+                                std::clamp(std::lround(outBlk[by][bx]), 0L, 65535L));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -648,66 +784,48 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
     totalTileCount_ += static_cast<int64_t>(tileWeights_.size());
     ++stats_.framesAccepted;
 
-    // Accumulate weighted pixels directly into accumNum_. Out-of-bounds pixels skipped cleanly.
-    parallelForRows(0, h_, numThreads_, [this, altPtr](int32_t y0, int32_t y1) {
-        for (int32_t y = y0; y < y1; ++y) {
-            const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
-            const int32_t t1y = std::clamp(y / kTileStep, 0, numTy_ - 1);
-            const int32_t iy0 = y - t0y * kTileStep;
-            const int32_t iy1 = y - t1y * kTileStep;
-            const uint32_t wy0 = (iy0 >= 0 && iy0 < kTileSize) ? winLut_[iy0] : 0;
-            const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
+    // Accumulate Wiener-filtered 32x32 tiles directly into accumNum_ using 4 disjoint phases
+    // (phaseY in {0,1}, phaseX in {0,1}) -> ZERO mutexes, ZERO races, ZERO extra full-frame RAM!
+    const NoiseModel noise = effectiveNoiseModel(meta_);
+    stats_.noiseProfileFromHal = noise.fromHal;
 
-            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+    for (int32_t phaseY = 0; phaseY < 2; ++phaseY) {
+        for (int32_t phaseX = 0; phaseX < 2; ++phaseX) {
+            const int32_t nRows = (numTy_ - phaseY + 1) / 2;
+            if (nRows <= 0) continue;
+            parallelForRows(0, nRows, numThreads_, [&, phaseX, phaseY](int32_t r0, int32_t r1) {
+                uint16_t mergedTile[32][32];
+                for (int32_t ri = r0; ri < r1; ++ri) {
+                    const int32_t ty = phaseY + ri * 2;
+                    const int32_t tileY0 = ty * kTileStep;
+                    for (int32_t tx = phaseX; tx < numTx_; tx += 2) {
+                        const size_t tIdx = static_cast<size_t>(ty) * numTx_ + tx;
+                        const uint32_t tw = tileWeights_[tIdx];
+                        if (tw == 0) continue;
+                        const int32_t tileX0 = tx * kTileStep;
 
-            for (int32_t x = 0; x < w_; ++x) {
-                const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
-                const int32_t t1x = std::clamp(x / kTileStep, 0, numTx_ - 1);
-                const int32_t ix0 = x - t0x * kTileStep;
-                const int32_t ix1 = x - t1x * kTileStep;
-                const uint32_t wx0 = (ix0 >= 0 && ix0 < kTileSize) ? winLut_[ix0] : 0;
-                const uint32_t wx1 = (ix1 >= 0 && ix1 < kTileSize) ? winLut_[ix1] : 0;
+                        wienerBlendTile32(
+                            ref_.data(), altPtr, w_, h_,
+                            tileX0, tileY0, tileOffsets_[tIdx],
+                            meta_, noise, params_.wienerC, mergedTile);
 
-                const size_t i00 = static_cast<size_t>(t0y) * numTx_ + t0x;
-                const size_t i10 = static_cast<size_t>(t0y) * numTx_ + t1x;
-                const size_t i01 = static_cast<size_t>(t1y) * numTx_ + t0x;
-                const size_t i11 = static_cast<size_t>(t1y) * numTx_ + t1x;
-
-                uint32_t addVal = 0;
-                const uint16_t refPix = ref_[static_cast<size_t>(y) * w_ + x];
-                uint16_t sval = refPix;
-
-                const uint32_t tw00 = tileWeights_[i00];
-                if (tw00 > 0) {
-                    if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i00], sval)) sval = refPix;
-                    addVal += static_cast<uint32_t>(sval) * (((wx0 * wy0) >> 5) * tw00);
-                }
-                if (t1x != t0x) {
-                    const uint32_t tw10 = tileWeights_[i10];
-                    if (tw10 > 0) {
-                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i10], sval)) sval = refPix;
-                        addVal += static_cast<uint32_t>(sval) * (((wx1 * wy0) >> 5) * tw10);
+                        const int32_t yEnd = std::min(h_, tileY0 + kTileSize);
+                        const int32_t xEnd = std::min(w_, tileX0 + kTileSize);
+                        for (int32_t y = tileY0; y < yEnd; ++y) {
+                            const int32_t ly = y - tileY0;
+                            const uint32_t wy = winLut_[ly];
+                            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+                            for (int32_t x = tileX0; x < xEnd; ++x) {
+                                const int32_t lx = x - tileX0;
+                                const uint32_t c = (static_cast<uint32_t>(winLut_[lx]) * wy) >> 5;
+                                ap[x] += static_cast<uint32_t>(mergedTile[ly][lx]) * (c * tw);
+                            }
+                        }
                     }
                 }
-                if (t1y != t0y) {
-                    const uint32_t tw01 = tileWeights_[i01];
-                    if (tw01 > 0) {
-                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i01], sval)) sval = refPix;
-                        addVal += static_cast<uint32_t>(sval) * (((wx0 * wy1) >> 5) * tw01);
-                    }
-                }
-                if (t1x != t0x && t1y != t0y) {
-                    const uint32_t tw11 = tileWeights_[i11];
-                    if (tw11 > 0) {
-                        if (!sampleShiftedPixel(altPtr, w_, h_, x, y, tileOffsets_[i11], sval)) sval = refPix;
-                        addVal += static_cast<uint32_t>(sval) * (((wx1 * wy1) >> 5) * tw11);
-                    }
-                }
-
-                ap[x] += addVal;
-            }
+            });
         }
-    });
+    }
 
     const auto tMerged = std::chrono::steady_clock::now();
     stats_.mergeMs += std::chrono::duration<double, std::milli>(tMerged - tAligned).count();

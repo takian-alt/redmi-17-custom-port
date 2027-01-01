@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace r17isp {
 
@@ -15,11 +17,33 @@ enum class CfaPattern : int32_t {
 enum class ColorProfile : int32_t {
     PIXEL = 0,
     IPHONE = 1,
+    SIGNATURE = 2, // Hybrid default: iPhone warm-natural color/skin/highlights + Pixel crisp detail/shadows
 };
 
 enum class CaptureMode : int32_t {
     HDR_PLUS = 0,
     NIGHT = 1,
+};
+
+// Standard Android Camera2 SENSOR_NOISE_PROFILE semantics:
+// Coefficients [S, O] are ALREADY in [0..1] linear space INCLUDING the frame's current gain!
+//   variance(y_lin) = max(O, S * y_lin + O)
+struct NoiseModel {
+    float s[4] = {0.f, 0.f, 0.f, 0.f}; // Shot noise slope per Bayer color (R, G0, G1, B)
+    float o[4] = {0.f, 0.f, 0.f, 0.f}; // Read noise offset per Bayer color
+    bool fromHal = false;
+};
+
+struct LensShadingMap {
+    int32_t rows = 0;
+    int32_t cols = 0;
+    // Row-major grid of gains, 4 floats per cell in (R, G0, G1, B) order.
+    std::vector<float> gains;
+
+    bool valid() const {
+        return rows >= 2 && cols >= 2 &&
+               gains.size() == static_cast<size_t>(rows) * static_cast<size_t>(cols) * 4u;
+    }
 };
 
 struct FrameMetadata {
@@ -34,11 +58,40 @@ struct FrameMetadata {
        -0.25f,  1.45f, -0.20f,
         0.02f, -0.42f,  1.40f
     };
+    NoiseModel noise;
+    LensShadingMap lsc;
     int32_t iso = 100;
     int64_t exposureTimeNs = 16666667;
     int32_t rotationDeg = 90;
     bool isFront = false;
+    bool useGpuFinish = true;
 };
+
+// Returns calibrated noise model (uses Camera2 SENSOR_NOISE_PROFILE when valid,
+// otherwise a conservative empirical Helio G91-Ultra / small-sensor ISO fallback).
+inline NoiseModel effectiveNoiseModel(const FrameMetadata& meta) {
+    if (meta.noise.fromHal) {
+        bool sane = false;
+        for (int i = 0; i < 4; ++i) {
+            if (meta.noise.s[i] > 1e-8f || meta.noise.o[i] > 1e-8f) {
+                sane = true;
+                break;
+            }
+        }
+        if (sane) return meta.noise;
+    }
+    const float g = std::clamp(static_cast<float>(meta.iso) / 100.f, 1.f, 32.f);
+    // Empirical [0..1] linear noise curve for a ~1/2.5" binned mobile CMOS sensor.
+    const float sVal = std::clamp(1.8e-4f * g, 1e-5f, 0.015f);
+    const float oVal = std::clamp(2.5e-5f * g * g, 1e-6f, 0.008f);
+    NoiseModel fb;
+    for (int i = 0; i < 4; ++i) {
+        fb.s[i] = sVal;
+        fb.o[i] = oVal;
+    }
+    fb.fromHal = false;
+    return fb;
+}
 
 struct ProfileParams {
     float targetMidLuma;      // Linear middle-gray exposure target
@@ -59,20 +112,42 @@ struct ProfileParams {
     float sharpenHaloClamp;   // Max per-pixel sharpen delta in [0, 1]
     int chromaDenoisePasses;  // Perceptual YUV chroma denoise passes
     float chromaDenoiseSigma; // Range sigma in perceptual sRGB YUV space
+    float lumaDenoiseStrength;// Noise-model-driven edge-aware luma denoise scale (smooths flat walls!)
+    float wienerC;            // Wiener frequency shrinkage aggressiveness (1.0 HDR+, 1.4 Night)
     float mergeMinDist;       // Temporal L1 below which weight = 1.0 (16-bit normalized l0)
     float mergeMaxDist;       // Temporal L1 above which tile is rejected
     float mergeFactor;        // Temporal weight falloff elongation
 };
 
 inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, int32_t iso, bool isFront = false) {
-    // ISO-adaptive noise tolerance for temporal merging.
     const float isoNorm = std::clamp((static_cast<float>(iso) - 100.f) / 1600.f, 0.f, 2.5f);
     const float noiseScale = 1.f + isoNorm * 0.90f;
 
     ProfileParams p{};
-    if (profile == ColorProfile::PIXEL) {
-        // Google Pixel look: clean neutral whites (fixed cool cast!), rich blacks, crisp micro-contrast,
-        // vibrant sky & foliage, natural healthy skin tones.
+    if (profile == ColorProfile::SIGNATURE) {
+        // Unified Flagship Hybrid (v0.3 default):
+        //   - iPhone's warm-natural white balance, flattering skin tones & smooth highlight roll-off
+        //   - Pixel's crisp micro-contrast, rich clean shadows & RCD detail
+        p.targetMidLuma = 0.137f;
+        p.shadowLiftStrength = 0.17f;
+        p.wbBiasR = 1.028f;
+        p.wbBiasG = 0.995f;
+        p.wbBiasB = 0.952f;
+        p.contrastStrength = 1.44f;
+        p.blackPercentile = 0.006f;
+        p.blackFloorTarget = 0.0035f;
+        p.highlightKnee = 0.86f;
+        p.saturation = 1.12f;
+        p.vibrance = 0.15f;
+        p.warmSkinBoost = 0.020f;
+        p.skinSharpenFactor = 0.52f;
+        p.clarityStrength = 0.28f;
+        p.sharpenStrength = 1.50f;
+        p.sharpenHaloClamp = 0.088f;
+        p.chromaDenoisePasses = 1;
+        p.chromaDenoiseSigma = 0.032f;
+        p.lumaDenoiseStrength = 1.15f;
+    } else if (profile == ColorProfile::PIXEL) {
         p.targetMidLuma = 0.135f;
         p.shadowLiftStrength = 0.18f;
         p.wbBiasR = 1.015f;
@@ -91,9 +166,8 @@ inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, in
         p.sharpenHaloClamp = 0.095f;
         p.chromaDenoisePasses = 1;
         p.chromaDenoiseSigma = 0.032f;
+        p.lumaDenoiseStrength = 1.00f;
     } else { // ColorProfile::IPHONE
-        // Apple iPhone look: warm-natural whites & cream walls, flattering skin tones,
-        // matched bright highlight headroom, rich shadows, smooth natural detail.
         p.targetMidLuma = 0.138f;
         p.shadowLiftStrength = 0.16f;
         p.wbBiasR = 1.035f;
@@ -112,15 +186,18 @@ inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, in
         p.sharpenHaloClamp = 0.085f;
         p.chromaDenoisePasses = 1;
         p.chromaDenoiseSigma = 0.032f;
+        p.lumaDenoiseStrength = 1.25f;
     }
 
-    // Front selfie camera (8 MP BGGR, fixed focus): flatter faces gracefully without harsh pore grit.
+    p.wienerC = 1.0f;
+
     if (isFront) {
         p.shadowLiftStrength += 0.05f;
         p.clarityStrength *= 0.72f;
         p.sharpenStrength *= 0.82f;
         p.skinSharpenFactor *= 0.85f;
         p.chromaDenoiseSigma *= 1.15f;
+        p.lumaDenoiseStrength *= 1.15f;
     }
 
     if (mode == CaptureMode::NIGHT) {
@@ -132,6 +209,8 @@ inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, in
         p.sharpenStrength *= 0.85f;
         p.chromaDenoisePasses = 2;
         p.chromaDenoiseSigma = 0.045f;
+        p.lumaDenoiseStrength *= 1.35f;
+        p.wienerC = 1.4f;
     }
 
     p.mergeFactor = 520.f * noiseScale;
@@ -153,6 +232,10 @@ struct BurstStats {
     float gainmapMaxLog2 = 2.0f;
     int32_t lastGlobalShiftX = 0;
     int32_t lastGlobalShiftY = 0;
+    int32_t hotPixelsFixed = 0;
+    bool lscApplied = false;
+    bool noiseProfileFromHal = false;
+    bool usedVulkanGpu = false;
 };
 
 inline int bayerColorIndex(CfaPattern cfa, int x, int y) {

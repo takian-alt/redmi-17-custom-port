@@ -10,6 +10,7 @@ option(BUILD_TESTING "Build standalone desktop unit tests" OFF)
 set(ISP_SOURCES
     streaming_align_merge.cpp
     finish_isp.cpp
+    vulkan_finish.cpp
 )
 
 if(ANDROID)
@@ -35,13 +36,17 @@ if(ANDROID)
         -Wl,--exclude-libs,ALL
     )
 
-    target_include_directories(redmi17isp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(redmi17isp PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+    )
 
     find_library(log-lib log)
     find_library(android-lib android)
     target_link_libraries(redmi17isp PRIVATE
         ${log-lib}
         ${android-lib}
+        ${CMAKE_DL_LIBS}
     )
 else()
     add_library(redmi17isp_core STATIC ${ISP_SOURCES})

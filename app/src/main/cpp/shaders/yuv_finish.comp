@@ -1,0 +1,78 @@
+#version 450
+
+// Perceptual YUV chroma bilateral + noise-model-driven 5x5 edge-aware luma denoise.
+// Tuned for ARM Mali-G52 (Bifrost, Vulkan 1.3) in compact 64-row (+12 halo) strips.
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InYuv {
+    vec4 srcData[]; // xyz = (Y, U, V), w = propagated perceptual sigmaY
+};
+
+layout(std430, binding = 1) writeonly buffer OutYuv {
+    vec4 dstData[]; // xyz = denoised (Y, U, V), w = sigmaY
+};
+
+layout(push_constant) uniform Params {
+    int width;
+    int height;
+    int radius;
+    int stepSize;
+    float invChromaSigma2;
+    float lumaStrength;
+    int doLuma;
+} pc;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+
+    int idx = y * pc.width + x;
+    vec4 center = srcData[idx];
+    if (y < pc.radius || y >= pc.height - pc.radius) {
+        dstData[idx] = center;
+        return;
+    }
+
+    float cy = center.x;
+    float cu = center.y;
+    float cv = center.z;
+    float sigY = max(0.004, center.w * pc.lumaStrength);
+    float invLuma2 = 0.5 / (sigY * sigY);
+
+    float wCSum = 1.0;
+    float uSum = cu;
+    float vSum = cv;
+
+    float wYSum = 1.0;
+    float ySum = cy;
+
+    for (int dy = -pc.radius; dy <= pc.radius; dy += pc.stepSize) {
+        int ny = y + dy;
+        int rowOff = ny * pc.width;
+        for (int dx = -pc.radius; dx <= pc.radius; dx += pc.stepSize) {
+            if (dx == 0 && dy == 0) continue;
+            int nx = clamp(x + dx, 0, pc.width - 1);
+            vec3 n = srcData[rowOff + nx].xyz;
+            float dY = n.x - cy;
+            float dU = n.y - cu;
+            float dV = n.z - cv;
+            float dC2 = dU * dU + dV * dV;
+
+            float wC = exp(-(dY * dY * 2.2 + dC2 * 3.0) * pc.invChromaSigma2);
+            wCSum += wC;
+            uSum += n.y * wC;
+            vSum += n.z * wC;
+
+            if (pc.doLuma != 0) {
+                float spatial = exp(-float(dx * dx + dy * dy) * 0.14);
+                float wY = spatial * exp(-(dY * dY * 1.15 + dC2 * 0.8) * invLuma2);
+                wYSum += wY;
+                ySum += n.x * wY;
+            }
+        }
+    }
+
+    float outY = (pc.doLuma != 0) ? (ySum / wYSum) : cy;
+    dstData[idx] = vec4(outY, uSum / wCSum, vSum / wCSum, center.w);
+}

@@ -9,6 +9,7 @@ import android.util.Rational
 import android.util.Size
 
 enum class ColorProfile(val id: Int, val label: String) {
+    SIGNATURE(2, "Signature"),
     PIXEL(0, "Pixel"),
     IPHONE(1, "iPhone"),
 }
@@ -41,6 +42,7 @@ data class CameraDeviceProfile(
     val hasFlash: Boolean,
     val hasAutoFocus: Boolean,
     val hasMacroFocus: Boolean,
+    val supportsLscMap: Boolean,
     val maxAfRegions: Int,
     val maxAeRegions: Int,
     val aeCompRange: Range<Int>,
@@ -62,10 +64,16 @@ data class FrameCaptureMeta(
     val whiteLevel: Float,
     val wbGains: FloatArray,
     val ccm: FloatArray,
+    val noiseProfile: FloatArray = FloatArray(8), // [S0,O0, S1,O1, S2,O2, S3,O3] in [0..1] linear (gain included)
+    val noiseFromHal: Boolean = false,
+    val lscGains: FloatArray? = null,
+    val lscRows: Int = 0,
+    val lscCols: Int = 0,
     val iso: Int,
     val exposureTimeNs: Long,
     val rotationDeg: Int,
     val isFront: Boolean,
+    val useGpuFinish: Boolean = true,
     val focalLengthMm: Float,
     val apertureFNumber: Float,
     val captureResult: TotalCaptureResult?,
@@ -81,6 +89,10 @@ data class IspStats(
     val peakRssMb: Double,
     val gainmapMinLog2: Float,
     val gainmapMaxLog2: Float,
+    val hotPixelsFixed: Int = 0,
+    val lscApplied: Boolean = false,
+    val noiseProfileFromHal: Boolean = false,
+    val usedVulkanGpu: Boolean = false,
 )
 
 data class CameraUiState(
@@ -89,11 +101,12 @@ data class CameraUiState(
     val cameraLabel: String = "12.6 MP • RGGB",
     val previewAspectRatio: Float = 3f / 4f,
     val captureMode: CaptureMode = CaptureMode.HDR_PLUS,
-    val colorProfile: ColorProfile = ColorProfile.PIXEL,
+    val colorProfile: ColorProfile = ColorProfile.SIGNATURE,
     val flashMode: FlashMode = FlashMode.OFF,
     val focusMode: FocusModeOption = FocusModeOption.AUTO,
     val ultraHdrEnabled: Boolean = false,
     val saveDngEnabled: Boolean = false,
+    val useGpuFinish: Boolean = true,
     val showDebugStats: Boolean = false,
     val frameCountOverride: Int = 0, // 0 = automatic per mode/camera
     val evIndex: Int = 0,

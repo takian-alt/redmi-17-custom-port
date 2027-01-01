@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
 class CameraViewModel(application: Application) : AndroidViewModel(application),
@@ -79,10 +78,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun toggleColorProfile() {
-        val next = if (_uiState.value.colorProfile == ColorProfile.PIXEL) {
-            ColorProfile.IPHONE
-        } else {
-            ColorProfile.PIXEL
+        val next = when (_uiState.value.colorProfile) {
+            ColorProfile.SIGNATURE -> ColorProfile.PIXEL
+            ColorProfile.PIXEL -> ColorProfile.IPHONE
+            ColorProfile.IPHONE -> ColorProfile.SIGNATURE
         }
         _uiState.update { it.copy(colorProfile = next) }
     }
@@ -117,8 +116,32 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         _uiState.update { it.copy(saveDngEnabled = !it.saveDngEnabled) }
     }
 
+    fun toggleGpuFinish() {
+        _uiState.update { it.copy(useGpuFinish = !it.useGpuFinish) }
+    }
+
     fun toggleDebugStats() {
         _uiState.update { it.copy(showDebugStats = !it.showDebugStats) }
+    }
+
+    fun exportDiagnostics() {
+        viewModelScope.launch {
+            val report = controller.buildDiagnosticsReport()
+            val uri = processor.saveDiagnostics(report)
+            if (uri != null) {
+                _uiState.update {
+                    it.copy(
+                        showSettingsSheet = false,
+                        statusMessage = "Saved Diagnostics to Downloads/Redmi17Cam",
+                        errorMessage = null,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(errorMessage = "Failed to export diagnostics report.")
+                }
+            }
+        }
     }
 
     fun setFrameCountOverride(count: Int) {
@@ -151,6 +174,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         controller.captureBurst(
             mode = state.captureMode,
             colorProfile = state.colorProfile,
+            useGpuFinish = state.useGpuFinish,
             frameCountOverride = state.frameCountOverride,
             deviceRotationDeg = deviceRotationDeg,
         )
@@ -159,7 +183,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     override fun onCameraOpened(profile: CameraDeviceProfile) {
         val mp = (profile.rawSize.width.toLong() * profile.rawSize.height.toLong()) / 1_000_000.0
         val label = String.format(Locale.US, "%.1f MP • %s", mp, profile.cfaName)
-        // Portrait viewfinder ratio = height / width of sensor preview size.
         val ratio = profile.previewSize.height.toFloat() / profile.previewSize.width.toFloat()
         _uiState.update {
             it.copy(
@@ -221,10 +244,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
                 )
                 if (saved != null) {
                     val dngNote = if (saved.dngUri != null) " + DNG" else ""
+                    val gpuNote = if (saved.stats.usedVulkanGpu) " • GPU" else ""
                     _uiState.update {
                         it.copy(
                             isProcessing = false,
-                            statusMessage = "Saved (${colorProfile.label}$dngNote)",
+                            statusMessage = "Saved (${colorProfile.label}$dngNote$gpuNote)",
                             lastSavedUri = saved.jpegUri,
                             lastStats = saved.stats,
                         )

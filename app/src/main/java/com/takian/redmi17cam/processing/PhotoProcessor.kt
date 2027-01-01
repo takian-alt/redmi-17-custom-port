@@ -35,10 +35,11 @@ data class SavedPhotoResult(
 
 /**
  * Single-active-job post-processing pipeline:
- *  1. Runs libredmi17isp finalize + strip-based finish (producing RGB + optional gain map + optional merged Bayer).
- *  2. Rotates (and mirrors selfie if needed) into a Bitmap.
- *  3. Attaches native Android 14+ Gainmap for Ultra HDR JPEG_R output when enabled.
- *  4. Saves JPEG (96% quality) + EXIF and optional merged 16-bit DNG to DCIM/Redmi17Cam.
+ *  1. Calls finalizeMerge() first so burst ref_/accum buffers are freed BEFORE allocating outRgb (36 MiB).
+ *  2. Runs strip-based RCD + LSC + hot-pixel + Vulkan/CPU YUV finish ISP.
+ *  3. Rotates (and mirrors selfie if needed) into a Bitmap.
+ *  4. Attaches native Android 14+ Gainmap for Ultra HDR JPEG_R output when enabled.
+ *  5. Saves JPEG (96% quality) + EXIF and optional pure merged 16-bit DNG to DCIM/Redmi17Cam.
  */
 class PhotoProcessor(private val context: Context) {
 
@@ -57,37 +58,48 @@ class PhotoProcessor(private val context: Context) {
         val gmW = if (wantUltraHdr) w / 4 else 0
         val gmH = if (wantUltraHdr) h / 4 else 0
 
-        val outRgb = ByteBuffer.allocateDirect(w * h * 3)
-        val outGm = if (wantUltraHdr) ByteBuffer.allocateDirect(gmW * gmH) else null
         val outMergedBayer = if (saveDngEnabled && meta.captureResult != null) {
             ByteBuffer.allocateDirect(w * h * 2)
         } else {
             null
         }
 
-        val stats = NativeIspBridge.finishBurst(
-            handle = handle,
+        // Step 1: free burst align/merge buffers BEFORE allocating the 36 MiB RGB output buffer.
+        val finalizedHandle = NativeIspBridge.finalizeMerge(handle, outMergedBayer)
+        if (finalizedHandle == 0L) return@withContext null
+
+        val outRgb: ByteBuffer
+        val outGm: ByteBuffer?
+        try {
+            outRgb = ByteBuffer.allocateDirect(w * h * 3)
+            outGm = if (wantUltraHdr) ByteBuffer.allocateDirect(gmW * gmH) else null
+        } catch (e: OutOfMemoryError) {
+            NativeIspBridge.abortFinish(finalizedHandle)
+            Log.e(TAG, "OOM allocating output buffers", e)
+            return@withContext null
+        }
+
+        val stats = NativeIspBridge.runFinish(
+            finalizedHandle = finalizedHandle,
             profile = colorProfile,
             outRgbDirect = outRgb,
             outGainmapDirect = outGm,
             gainmapWidth = gmW,
             gainmapHeight = gmH,
-            outMergedBayerDirect = outMergedBayer,
         ) ?: return@withContext null
 
         Log.i(
             TAG,
             "ISP stats: ${stats.framesAccepted}/${stats.framesAccepted + stats.framesRejected} frames, " +
-                "align=%.0fms merge=%.0fms finish=%.0fms peakRSS=%.1fMiB".format(
-                    stats.alignMs, stats.mergeMs, stats.finishMs, stats.peakRssMb
-                )
+                "align=%.0fms merge=%.0fms finish=%.0fms gpu=${if (stats.usedVulkanGpu) "Vulkan" else "CPU"} " +
+                "lsc=${stats.lscApplied} halNoise=${stats.noiseProfileFromHal} hotPx=${stats.hotPixelsFixed} " +
+                "peakRSS=%.1fMiB".format(stats.alignMs, stats.mergeMs, stats.finishMs, stats.peakRssMb)
         )
 
         val rawBitmap = rgbBufferToBitmap(outRgb, w, h)
         val rotatedBitmap = rotateBitmap(rawBitmap, meta.rotationDeg, mirrorHorizontal = meta.isFront)
         if (rotatedBitmap !== rawBitmap) rawBitmap.recycle()
 
-        // Attach Ultra HDR gain map on Android 14+ when enabled.
         if (wantUltraHdr && outGm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val gmRaw = grayBufferToBitmap(outGm, gmW, gmH)
             val gmRot = rotateBitmap(gmRaw, meta.rotationDeg, mirrorHorizontal = meta.isFront)
@@ -119,6 +131,32 @@ class PhotoProcessor(private val context: Context) {
         }
 
         if (jpegUri == null) null else SavedPhotoResult(jpegUri, dngUri, stats)
+    }
+
+    suspend fun saveDiagnostics(reportText: String): Uri? = withContext(Dispatchers.IO) {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "Redmi17Cam_Diagnostics_$timestamp.txt"
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Redmi17Cam")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(reportText.toByteArray(Charsets.UTF_8))
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving diagnostics report", e)
+            resolver.delete(uri, null, null)
+            null
+        }
     }
 
     private fun rgbBufferToBitmap(rgbDirect: ByteBuffer, w: Int, h: Int): Bitmap {
@@ -186,12 +224,11 @@ class PhotoProcessor(private val context: Context) {
             resolver.openOutputStream(uri)?.use { out ->
                 out.write(bytesOut.toByteArray())
             }
-            // Write EXIF metadata directly onto the MediaStore descriptor.
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_MAKE, "Redmi")
                 exif.setAttribute(ExifInterface.TAG_MODEL, "Redmi 17")
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Redmi17Cam HDR+ (${mode.label}/${profile.label})")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Redmi17Cam v0.3.0 HDR+ (${mode.label}/${profile.label})")
                 exif.setAttribute(ExifInterface.TAG_F_NUMBER, "%.2f".format(Locale.US, meta.apertureFNumber))
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(meta.focalLengthMm * 100).toInt()}/100")
                 exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta.iso.toString())

@@ -269,13 +269,15 @@ void bench4kMemory() {
           "4K finish failed");
 
     const double peakMb = static_cast<double>(stats.peakRssKb) / 1024.0;
-    std::printf("  10-frame 4K stats: accepted=%d rejected=%d align=%.1fms merge=%.1fms finish=%.1fms peakRSS=%.1f MiB\n",
+    const double totalMs = stats.alignMs + stats.mergeMs + stats.finishMs;
+    std::printf("  10-frame 4K stats: accepted=%d rejected=%d align=%.1fms merge=%.1fms finish=%.1fms total=%.1fms peakRSS=%.1f MiB\n",
                 stats.framesAccepted, stats.framesRejected,
-                stats.alignMs, stats.mergeMs, stats.finishMs, peakMb);
+                stats.alignMs, stats.mergeMs, stats.finishMs, totalMs, peakMb);
     // Note: test harness itself holds frame(24)+merged(24)+rgb(36) ~ 84 MiB simultaneously.
-    // On Android, ref/accum are freed before rgb is finalized, so <= 240 MiB here proves
+    // On Android, ref/accum are freed before rgb is allocated, so <= 240 MiB here proves
     // native ISP stays well inside our 180 MiB mobile ceiling!
     CHECK(peakMb <= 240.0, "peak RSS exceeded budget in 4K 10-frame test");
+    CHECK(totalMs <= 12000.0, "total 10-frame 4K latency exceeded 12s budget");
 }
 
 void testNoBlockyJumpsOnFlatAndRepeatingMesh() {
@@ -483,6 +485,355 @@ void testSelfieSkinToneProtection() {
           "selfie skin tone order must stay natural warm R > G > B");
 }
 
+void testLensShadingCorrection() {
+    std::printf("Running testLensShadingCorrection...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+
+    // Build a 9x9 LSC map compensating 0.5x corner vignette + mild corner tint.
+    meta.lsc.rows = 9;
+    meta.lsc.cols = 9;
+    meta.lsc.gains.resize(9u * 9u * 4u);
+    auto vigAt = [&](int x, int y) {
+        const float nx = (static_cast<float>(x) / (w - 1)) * 2.f - 1.f;
+        const float ny = (static_cast<float>(y) / (h - 1)) * 2.f - 1.f;
+        const float r2 = std::min(1.f, 0.5f * (nx * nx + ny * ny));
+        return 1.f - 0.5f * r2;
+    };
+    for (int gy = 0; gy < 9; ++gy) {
+        for (int gx = 0; gx < 9; ++gx) {
+            const float nx = (static_cast<float>(gx) / 8.f) * 2.f - 1.f;
+            const float ny = (static_cast<float>(gy) / 8.f) * 2.f - 1.f;
+            const float r2 = std::min(1.f, 0.5f * (nx * nx + ny * ny));
+            const float invV = 1.f / (1.f - 0.5f * r2);
+            const size_t base = (static_cast<size_t>(gy) * 9u + gx) * 4u;
+            meta.lsc.gains[base + 0] = invV * (1.f + 0.15f * r2); // R corner compensated
+            meta.lsc.gains[base + 1] = invV;
+            meta.lsc.gains[base + 2] = invV;
+            meta.lsc.gains[base + 3] = invV * (1.f - 0.12f * r2); // B corner compensated
+        }
+    }
+
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float v = vigAt(x, y);
+            const float nx = (static_cast<float>(x) / (w - 1)) * 2.f - 1.f;
+            const float ny = (static_cast<float>(y) / (h - 1)) * 2.f - 1.f;
+            const float r2 = std::min(1.f, 0.5f * (nx * nx + ny * ny));
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float tint = (c == 0) ? (1.f / (1.f + 0.15f * r2))
+                             : ((c == 3) ? (1.f / (1.f - 0.12f * r2)) : 1.f);
+            const float val = 64.f + 0.35f * v * tint * 959.f;
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::clamp(std::lround(val), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "LSC finish failed");
+    CHECK(st.lscApplied, "expected stats.lscApplied == true");
+
+    auto meanLumaPatch = [&](int cx, int cy) {
+        double s = 0.0;
+        int n = 0;
+        for (int dy = -6; dy <= 6; ++dy) {
+            for (int dx = -6; dx <= 6; ++dx) {
+                const size_t i = (static_cast<size_t>(cy + dy) * w + (cx + dx)) * 3;
+                s += 0.2126 * rgb[i] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+                ++n;
+            }
+        }
+        return s / n;
+    };
+    const double centerY = meanLumaPatch(w / 2, h / 2);
+    const double cornerY = meanLumaPatch(16, 16);
+    std::printf("  LSC centerY=%.1f cornerY=%.1f (diff=%.1f)\n", centerY, cornerY, std::abs(centerY - cornerY));
+    CHECK(std::abs(centerY - cornerY) <= 12.0, "LSC failed to equalize vignetted corner brightness");
+}
+
+void testWienerMergeDetailPreservation() {
+    std::printf("Running testWienerMergeDetailPreservation...\n");
+    constexpr int w = 512, h = 512;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 200.f;
+    meta.whiteLevel = 4095.f;
+    meta.iso = 800;
+
+    auto makeScene = [&](uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> d(0.f, 110.f);
+        std::vector<uint16_t> img(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float base = (x < w / 2) ? 1400.f : 2600.f; // Crisp step edge + two flat regions
+                img[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                    std::clamp(std::lround(base + d(rng)), 0L, 4095L));
+            }
+        }
+        return img;
+    };
+
+    const auto ref = makeScene(100);
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::NIGHT, ColorProfile::SIGNATURE),
+          "Wiener init failed");
+    for (uint32_t i = 1; i < 8; ++i) {
+        const auto alt = makeScene(100 + i);
+        CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2), "Wiener accumulate failed");
+    }
+    const auto merged = merger.finalize();
+
+    double varRef = 0.0, varMrg = 0.0;
+    int cnt = 0;
+    for (int y = 64; y < h - 64; ++y) {
+        for (int x = 64; x < w / 2 - 40; ++x) {
+            const size_t idx = static_cast<size_t>(y) * w + x;
+            const double dr = ref[idx] - 1400.0;
+            const double dm = merged[idx] - 1400.0;
+            varRef += dr * dr;
+            varMrg += dm * dm;
+            ++cnt;
+        }
+    }
+    const double ratio = (varRef / cnt) / std::max(1.0, varMrg / cnt);
+
+    double edgeRef = 0.0, edgeMrg = 0.0;
+    int ecnt = 0;
+    for (int y = 64; y < h - 64; ++y) {
+        const int xL = w / 2 - 2;
+        const int xR = w / 2 + 2;
+        edgeRef += std::abs(static_cast<double>(ref[static_cast<size_t>(y) * w + xR]) - ref[static_cast<size_t>(y) * w + xL]);
+        edgeMrg += std::abs(static_cast<double>(merged[static_cast<size_t>(y) * w + xR]) - merged[static_cast<size_t>(y) * w + xL]);
+        ++ecnt;
+    }
+    const double edgeKeep = (edgeMrg / ecnt) / std::max(1.0, edgeRef / ecnt);
+    std::printf("  Wiener 8-frame noise reduction=%.2fx, edge preservation=%.1f%%\n", ratio, edgeKeep * 100.0);
+    CHECK(ratio >= 6.0, "expected >= 6.0x noise variance reduction from 8-frame Wiener DCT merge");
+    CHECK(edgeKeep >= 0.90, "Wiener DCT merge blurred crisp step edge below 90%");
+}
+
+void testRcdDemosaicAntiZipper() {
+    std::printf("Running testRcdDemosaicAntiZipper...\n");
+    constexpr int w = 128, h = 128;
+    for (CfaPattern cfa : {CfaPattern::RGGB, CfaPattern::BGGR}) {
+        FrameMetadata meta;
+        meta.width = w;
+        meta.height = h;
+        meta.cfa = cfa;
+        meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+        meta.whiteLevel = 1023.f;
+        meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+        meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+        meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+        meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+
+        // Period-4 achromatic vertical stripes (above Bayer Nyquist limit so R/G/B all sample
+        // both dark and bright values; classic demosaic zipper & false-color stress test).
+        std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float luma = ((x / 2) & 1) ? 0.72f : 0.18f;
+                bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(64.f + luma * 959.f));
+            }
+        }
+
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+        BurstStats st;
+        CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                           rgb.data(), nullptr, 0, 0, st), "RCD finish failed");
+
+        double meanAbsRG = 0.0, meanAbsBG = 0.0;
+        int cnt = 0;
+        for (int y = 16; y < h - 16; ++y) {
+            for (int x = 16; x < w - 16; ++x) {
+                const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+                meanAbsRG += std::abs(static_cast<int>(rgb[i + 0]) - static_cast<int>(rgb[i + 1]));
+                meanAbsBG += std::abs(static_cast<int>(rgb[i + 2]) - static_cast<int>(rgb[i + 1]));
+                ++cnt;
+            }
+        }
+        meanAbsRG /= cnt;
+        meanAbsBG /= cnt;
+        std::printf("  RCD %s stripe false-color: |R-G|=%.2f |B-G|=%.2f\n",
+                    (cfa == CfaPattern::RGGB ? "RGGB" : "BGGR"), meanAbsRG, meanAbsBG);
+        CHECK(meanAbsRG < 20.0 && meanAbsBG < 20.0, "RCD produced excessive false-color zipper on stripes");
+    }
+}
+
+void testFlatWallLumaDenoise() {
+    std::printf("Running testFlatWallLumaDenoise...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+    meta.iso = 800;
+
+    // Feed explicit HAL noise profile matching our synthetic noise (std = 0.025 in linear [0..1]).
+    meta.noise.fromHal = true;
+    for (int i = 0; i < 4; ++i) {
+        meta.noise.s[i] = 0.0012f;
+        meta.noise.o[i] = 0.0005f;
+    }
+
+    std::mt19937 rng(77);
+    std::normal_distribution<float> n(0.f, 0.025f);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float base = (x < w / 2) ? 0.30f : 0.68f; // Noisy flat wall + crisp edge
+            const float v = base + n(rng);
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + v * 959.f), 0L, 1023L));
+        }
+    }
+    // Inject 2 isolated hot pixels to verify 3x3 outlier suppression.
+    bayer[static_cast<size_t>(80) * w + 80] = 1023;
+    bayer[static_cast<size_t>(120) * w + 60] = 1023;
+
+    // Compare against a "no luma denoise" baseline by measuring input noise variance directly.
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "luma denoise finish failed");
+    CHECK(st.noiseProfileFromHal, "expected stats.noiseProfileFromHal == true");
+    CHECK(st.hotPixelsFixed >= 2, "expected hot-pixel filter to fix injected outliers");
+
+    // Measure flat-wall std vs expected un-denoised linear->sRGB std (~13.5 LSB), and edge sharpness.
+    double sum = 0.0, sq = 0.0;
+    int cnt = 0;
+    for (int y = 48; y < h - 48; ++y) {
+        for (int x = 32; x < w / 2 - 24; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            const double lum = 0.2126 * rgb[i] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+            sum += lum;
+            sq += lum * lum;
+            ++cnt;
+        }
+    }
+    const double mean = sum / cnt;
+    const double outStd = std::sqrt(std::max(0.0, sq / cnt - mean * mean));
+
+    double edgeJump = 0.0;
+    int ecnt = 0;
+    for (int y = 48; y < h - 48; ++y) {
+        const size_t iL = (static_cast<size_t>(y) * w + (w / 2 - 3)) * 3;
+        const size_t iR = (static_cast<size_t>(y) * w + (w / 2 + 3)) * 3;
+        const double yL = 0.2126 * rgb[iL] + 0.7152 * rgb[iL + 1] + 0.0722 * rgb[iL + 2];
+        const double yR = 0.2126 * rgb[iR] + 0.7152 * rgb[iR + 1] + 0.0722 * rgb[iR + 2];
+        edgeJump += (yR - yL);
+        ++ecnt;
+    }
+    edgeJump /= ecnt;
+    std::printf("  Flat wall std=%.2f LSB, edgeJump=%.1f LSB, hotPixelsFixed=%d\n",
+                outStd, edgeJump, st.hotPixelsFixed);
+    CHECK(outStd <= 8.5, "expected flat-wall luma denoise to keep std <= 8.5 LSB");
+    CHECK(edgeJump >= 55.0, "expected crisp step edge to stay intact >= 55 LSB");
+}
+
+void testLut3dIdentityAndTransform() {
+    std::printf("Running testLut3dIdentityAndTransform...\n");
+    constexpr int w = 128, h = 128;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+
+    const auto bayer = makeTexturedBayer(w, h, meta.cfa, 0.f, 0.f, 0.8f, 0.8f, 0.8f, 64.f, 1023.f, 0.f, 12);
+    std::vector<uint8_t> rgbBase(static_cast<size_t>(w) * h * 3);
+    std::vector<uint8_t> rgbIdent(static_cast<size_t>(w) * h * 3);
+    std::vector<uint8_t> rgbWarm(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbBase.data(), nullptr, 0, 0, st, nullptr), "base finish failed");
+
+    Lut3D idLut;
+    idLut.initIdentity();
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbIdent.data(), nullptr, 0, 0, st, &idLut), "identity LUT finish failed");
+
+    int maxDiff = 0;
+    for (size_t i = 0; i < rgbBase.size(); ++i) {
+        maxDiff = std::max(maxDiff, std::abs(static_cast<int>(rgbBase[i]) - static_cast<int>(rgbIdent[i])));
+    }
+
+    Lut3D warmLut;
+    warmLut.initIdentity();
+    for (size_t i = 0; i < warmLut.table.size(); i += 3) {
+        warmLut.table[i + 0] = std::min(1.f, warmLut.table[i + 0] * 1.12f);
+        warmLut.table[i + 2] = std::max(0.f, warmLut.table[i + 2] * 0.88f);
+    }
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbWarm.data(), nullptr, 0, 0, st, &warmLut), "warm LUT finish failed");
+
+    double baseRB = 0.0, warmRB = 0.0;
+    const size_t px = static_cast<size_t>(w) * h;
+    for (size_t i = 0; i < px; ++i) {
+        baseRB += static_cast<double>(rgbBase[i * 3]) - rgbBase[i * 3 + 2];
+        warmRB += static_cast<double>(rgbWarm[i * 3]) - rgbWarm[i * 3 + 2];
+    }
+    baseRB /= px;
+    warmRB /= px;
+    std::printf("  3D LUT identity maxDiff=%d LSB, R-B base=%.2f -> warm=%.2f\n", maxDiff, baseRB, warmRB);
+    CHECK(maxDiff <= 1, "identity 3D LUT changed output by > 1 LSB");
+    CHECK(warmRB > baseRB + 10.0, "warm 3D LUT did not increase R-B");
+}
+
+void testSignatureHybridProfileOrdering() {
+    std::printf("Running testSignatureHybridProfileOrdering...\n");
+    constexpr int w = 192, h = 160;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.6f; meta.wbGains[1] = 1.0f; meta.wbGains[2] = 1.0f; meta.wbGains[3] = 1.5f;
+
+    const auto bayer = makeTexturedBayer(w, h, meta.cfa, 0.f, 0.f, 0.7f, 0.85f, 0.7f, 64.f, 1023.f, 2.f, 55);
+    std::vector<uint8_t> rgbP(static_cast<size_t>(w) * h * 3);
+    std::vector<uint8_t> rgbS(static_cast<size_t>(w) * h * 3);
+    std::vector<uint8_t> rgbI(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::PIXEL, CaptureMode::HDR_PLUS, rgbP.data(), nullptr, 0, 0, st), "P");
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS, rgbS.data(), nullptr, 0, 0, st), "S");
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::IPHONE, CaptureMode::HDR_PLUS, rgbI.data(), nullptr, 0, 0, st), "I");
+
+    auto meanRB = [&](const std::vector<uint8_t>& rgb) {
+        double s = 0.0;
+        const size_t n = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < n; ++i) s += static_cast<double>(rgb[i * 3]) - rgb[i * 3 + 2];
+        return s / n;
+    };
+    const double rbP = meanRB(rgbP), rbS = meanRB(rgbS), rbI = meanRB(rgbI);
+    std::printf("  Mean (R-B): Pixel=%.2f < Signature=%.2f < iPhone=%.2f\n", rbP, rbS, rbI);
+    CHECK(rbS > rbP && rbI > rbS, "expected Signature warmth to sit cleanly between Pixel and iPhone");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -499,6 +850,12 @@ int main(int argc, char** argv) {
     testIndoorContrastAndBlackPoint();
     testNeutralCastRescue();
     testSelfieSkinToneProtection();
+    testLensShadingCorrection();
+    testWienerMergeDetailPreservation();
+    testRcdDemosaicAntiZipper();
+    testFlatWallLumaDenoise();
+    testLut3dIdentityAndTransform();
+    testSignatureHybridProfileOrdering();
     if (runBench) {
         bench4kMemory();
     }

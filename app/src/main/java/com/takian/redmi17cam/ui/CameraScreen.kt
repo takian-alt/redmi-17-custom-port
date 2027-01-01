@@ -76,6 +76,7 @@ import com.takian.redmi17cam.camera.FocusModeOption
 import kotlinx.coroutines.delay
 import java.util.Locale
 
+private val AccentSignature = Color(0xFF7DD3C0)
 private val AccentAmber = Color(0xFFFFD166)
 private val AccentPixel = Color(0xFF8AB4F8)
 private val GlassBg = Color(0x88141414)
@@ -95,7 +96,9 @@ fun CameraScreen(
     onToggleMacro: () -> Unit,
     onToggleUltraHdr: () -> Unit,
     onToggleSaveDng: () -> Unit,
+    onToggleGpuFinish: () -> Unit,
     onToggleDebugStats: () -> Unit,
+    onExportDiagnostics: () -> Unit,
     onFrameCountOverride: (Int) -> Unit,
     onSetSettingsVisible: (Boolean) -> Unit,
     onEvChange: (Int) -> Unit,
@@ -167,16 +170,17 @@ fun CameraScreen(
                     )
                 }
 
-                // Switchable Color Profile pill: Pixel (default) <-> iPhone
+                // Switchable Color Profile pill: Signature (default) -> Pixel -> iPhone
+                val profileAccent = when (state.colorProfile) {
+                    ColorProfile.SIGNATURE -> AccentSignature
+                    ColorProfile.PIXEL -> AccentPixel
+                    ColorProfile.IPHONE -> AccentAmber
+                }
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(GlassBg)
-                        .border(
-                            1.dp,
-                            if (state.colorProfile == ColorProfile.PIXEL) AccentPixel else AccentAmber,
-                            RoundedCornerShape(50)
-                        )
+                        .border(1.dp, profileAccent, RoundedCornerShape(50))
                         .clickable { onToggleProfile() }
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -184,7 +188,7 @@ fun CameraScreen(
                     Icon(
                         imageVector = Icons.Rounded.AutoAwesome,
                         contentDescription = null,
-                        tint = if (state.colorProfile == ColorProfile.PIXEL) AccentPixel else AccentAmber,
+                        tint = profileAccent,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
@@ -359,13 +363,17 @@ fun CameraScreen(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "Frames: %d/%d  w=%.2f\nAlign: %.0fms  Merge: %.0fms\nFinish: %.0fms  RSS: %.1f MiB",
+                                    "Frames: %d/%d  w=%.2f  GPU=%s\nAlign: %.0fms  Merge: %.0fms  Finish: %.0fms\nLSC=%s  Noise=%s  HotPx=%d  RSS=%.1fMiB",
                                     s.framesAccepted,
                                     s.framesAccepted + s.framesRejected,
                                     s.avgTileWeight,
+                                    if (s.usedVulkanGpu) "Vulkan" else "CPU",
                                     s.alignMs,
                                     s.mergeMs,
                                     s.finishMs,
+                                    if (s.lscApplied) "On" else "Off",
+                                    if (s.noiseProfileFromHal) "HAL" else "Emp",
+                                    s.hotPixelsFixed,
                                     s.peakRssMb
                                 ),
                                 color = Color(0xFF9BE7FF),
@@ -532,8 +540,15 @@ fun CameraScreen(
                 Spacer(Modifier.height(16.dp))
 
                 SettingToggleRow(
+                    title = "GPU Acceleration (Vulkan)",
+                    subtitle = "Runs YUV chroma & luma denoise on Mali-G52 GPU (CPU fallback)",
+                    checked = state.useGpuFinish,
+                    onCheckedChange = { onToggleGpuFinish() }
+                )
+                Spacer(Modifier.height(10.dp))
+                SettingToggleRow(
                     title = "Save merged 16-bit DNG",
-                    subtitle = "Saves linear denoised RAW alongside JPEG (larger files)",
+                    subtitle = "Saves pure linear merged RAW alongside JPEG (larger files)",
                     checked = state.saveDngEnabled,
                     onCheckedChange = { onToggleSaveDng() }
                 )
@@ -547,7 +562,7 @@ fun CameraScreen(
                 Spacer(Modifier.height(10.dp))
                 SettingToggleRow(
                     title = "Show ISP debug stats",
-                    subtitle = "Displays align/merge/finish timing & peak RAM overlay",
+                    subtitle = "Displays GPU/LSC/noise/hot-pixel stats & peak RAM overlay",
                     checked = state.showDebugStats,
                     onCheckedChange = { onToggleDebugStats() }
                 )
@@ -563,6 +578,19 @@ fun CameraScreen(
                         )
                     }
                 }
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = onExportDiagnostics,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Export Camera Diagnostics")
+                }
+                Text(
+                    text = "Saves sensor dump, 50 MP remosaic check, LSC & noise profile to Downloads/Redmi17Cam",
+                    color = Color(0xFF9E9E9E),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
                 Spacer(Modifier.height(28.dp))
             }
         }
