@@ -151,9 +151,22 @@ class AutoSceneController {
         } else {
             0f
         }
-        val isSteady = false
-        val burstFrameDelta = 0
-        val autoNightShutterMs = 0
+        // Automation #3: Gyro/Linear-Accel stability over [nowMs-400ms, nowMs-50ms] (excludes shutter tap jolt!).
+        val isSteady = if (AutoSceneFlags.ENABLE_GYRO_STABILITY && hasMotionSensor) {
+            computeSteadyWindow(nowMs)
+        } else {
+            false
+        }
+        val isLowLight = (previewIso >= 600 || previewExpNs >= 25_000_000L)
+        val burstFrameDelta = if (AutoSceneFlags.ENABLE_GYRO_STABILITY && isSteady && isLowLight && !isManualNight) 2 else 0
+        // Snap auto-night shutter strictly to 10ms multiples (50 Hz safe).
+        val autoNightShutterMs = if (AutoSceneFlags.ENABLE_GYRO_STABILITY &&
+            isSteady && isLowLight && manualEvIndex == 0 && !isManualNight
+        ) {
+            if (isFront) 60 else 80
+        } else {
+            0
+        }
         val dehazeBlackShift = 0f
 
         val telemetry = if (AutoSceneFlags.ENABLE_DEBUG_EXIF_TELEMETRY) {
@@ -182,6 +195,30 @@ class AutoSceneController {
             dehazeBlackShift = dehazeBlackShift,
             telemetryAscii = telemetry,
         )
+    }
+
+    /**
+     * Evaluates motion stability over [nowMs - 400ms, nowMs - 50ms], explicitly ignoring
+     * the final 50ms finger-tap jolt on the shutter button.
+     */
+    private fun computeSteadyWindow(nowMs: Long): Boolean {
+        val windowStart = nowMs - 400L
+        val windowEnd = nowMs - 50L
+        var sum = 0.0
+        var maxMag = 0f
+        var count = 0
+        synchronized(motionHistory) {
+            for (s in motionHistory) {
+                if (s.timestampMs in windowStart..windowEnd) {
+                    sum += s.magnitude
+                    if (s.magnitude > maxMag) maxMag = s.magnitude
+                    ++count
+                }
+            }
+        }
+        if (count < 3) return false
+        val meanMag = (sum / count).toFloat()
+        return meanMag < 0.18f && maxMag < 0.45f
     }
 
     companion object {
