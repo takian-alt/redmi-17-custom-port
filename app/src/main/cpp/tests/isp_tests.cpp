@@ -1456,6 +1456,104 @@ void testHighlightMonotonicityRamp() {
     CHECK(worstDrop <= 2.0, "highlight ramp reversed/posterized (luminance dip > 2.0 LSB)!");
 }
 
+void testNightDarkSkyNoLavender() {
+    std::printf("Running testNightDarkSkyNoLavender...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    // Real Redmi 17 indoor/night WB + CCM (strong B boost that turns dark sky noise lavender!).
+    meta.wbGains[0] = 1.35f; meta.wbGains[1] = 1.00f; meta.wbGains[2] = 1.00f; meta.wbGains[3] = 1.92f;
+    meta.ccm[0] = 1.611f; meta.ccm[1] = -0.664f; meta.ccm[2] = 0.053f;
+    meta.ccm[3] = -0.285f; meta.ccm[4] = 1.414f; meta.ccm[5] = -0.129f;
+    meta.ccm[6] = -0.250f; meta.ccm[7] = -1.074f; meta.ccm[8] = 2.324f;
+    meta.iso = 3200;
+    meta.isFront = false;
+    meta.noise.fromHal = true;
+    for (int i = 0; i < 4; ++i) { meta.noise.s[i] = 0.005f; meta.noise.o[i] = 0.0f; }
+
+    // Dark flat night sky (< 0.03 linear) in upper 70% with R/B chroma noise + lit building strip at bottom.
+    std::mt19937 rng(909);
+    std::normal_distribution<float> n(0.f, 0.014f);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const bool isSky = (y < h * 7 / 10);
+            const float base = isSky ? 0.020f : 0.25f;
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float rbBias = (isSky && (c == 0 || c == 3)) ? 0.008f : 0.f;
+            const float v = std::max(0.f, base + rbBias + (isSky ? n(rng) : 0.f));
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + v * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::NIGHT,
+                       rgb.data(), nullptr, 0, 0, st), "night sky finish failed");
+
+    double sumY = 0.0, sumRG = 0.0, sumBG = 0.0;
+    int cnt = 0;
+    for (int y = 24; y < h / 2; ++y) {
+        for (int x = 24; x < w - 24; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            sumY += 0.2126 * rgb[i] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+            sumRG += std::abs(static_cast<double>(rgb[i]) - rgb[i + 1]);
+            sumBG += std::abs(static_cast<double>(rgb[i + 2]) - rgb[i + 1]);
+            ++cnt;
+        }
+    }
+    const double meanY = sumY / cnt;
+    const double meanRG = sumRG / cnt;
+    const double meanBG = sumBG / cnt;
+    std::printf("  Night sky: meanY=%.1f, |R-G|=%.1f, |B-G|=%.1f\n", meanY, meanRG, meanBG);
+    CHECK(meanY <= 60.0, "night sky over-brightened (day-for-night > 60 LSB)!");
+    CHECK(meanRG <= 10.0 && meanBG <= 10.0, "night sky still has lavender/purple chroma cast!");
+}
+
+void testNightPedestrianGhostRejection() {
+    std::printf("Running testNightPedestrianGhostRejection...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 1600;
+
+    std::vector<uint16_t> ref(static_cast<size_t>(w) * h, 260);
+    std::vector<uint16_t> alt = ref;
+    // Simulate walking pedestrian shifting across dark pavement in NIGHT burst.
+    for (int y = 96; y < 160; ++y) {
+        for (int x = 100; x < 140; ++x) {
+            ref[static_cast<size_t>(y) * w + x] = 160;
+            alt[static_cast<size_t>(y) * w + x] = 520;
+        }
+    }
+
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::NIGHT, ColorProfile::SIGNATURE),
+          "night ghost init failed");
+    CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2),
+          "night ghost accumulate failed");
+    const auto merged = merger.finalize();
+
+    double pedSum = 0.0;
+    int cnt = 0;
+    for (int y = 108; y < 148; ++y) {
+        for (int x = 108; x < 132; ++x) {
+            pedSum += merged[static_cast<size_t>(y) * w + x];
+            ++cnt;
+        }
+    }
+    const double meanPed = pedSum / cnt;
+    std::printf("  Night pedestrian center merged=%.1f (ref=160.0, alt=520.0)\n", meanPed);
+    CHECK(meanPed <= 185.0, "walking pedestrian ghosted in NIGHT mode merge!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1493,6 +1591,8 @@ int main(int argc, char** argv) {
     testFlickerGainNormalizationMerge();
     testFaceWeightedSharpnessSelector();
     testHighlightMonotonicityRamp();
+    testNightDarkSkyNoLavender();
+    testNightPedestrianGhostRejection();
     if (runBench) {
         bench4kMemory();
     }

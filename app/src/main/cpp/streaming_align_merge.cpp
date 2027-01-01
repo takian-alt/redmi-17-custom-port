@@ -265,6 +265,7 @@ void wienerBlendTile32(const uint16_t* refPtr,
                        const FrameMetadata& meta,
                        const NoiseModel& noise,
                        float wienerC,
+                       bool isNightMode,
                        uint16_t outTile[32][32]) {
     const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
     const bool useSubpixel = (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f);
@@ -365,9 +366,12 @@ void wienerBlendTile32(const uint16_t* refPtr,
 
                     dct8x8Inverse(altDct, outBlk);
 
-                    // Per-pixel ghost guard: moving hands, mouths, and blinking eyes snap cleanly back
-                    // to the sharpest reference frame (eliminates translucent double-exposure ghosting).
-                    const float ghostThresh = std::max(0.032f * range, 3.8f * std::sqrt(varDct));
+                    // Per-pixel ghost guard: moving hands, mouths, blinking eyes, and walking pedestrians
+                    // snap cleanly back to the sharpest reference frame while preserving multi-frame Gaussian SNR.
+                    const float ghostThresh = isNightMode
+                        ? std::max(0.028f * range, 3.6f * std::sqrt(varDct))
+                        : std::max(0.032f * range, 3.8f * std::sqrt(varDct));
+                    const float snapSpan = isNightMode ? 0.40f : 0.60f;
                     for (int by = 0; by < 8; ++by) {
                         const int ly = baseLy + by * 2;
                         for (int bx = 0; bx < 8; ++bx) {
@@ -377,7 +381,7 @@ void wienerBlendTile32(const uint16_t* refPtr,
                             const float delta = std::abs(av - rv);
                             float outVal = outBlk[by][bx];
                             if (delta > ghostThresh) {
-                                const float snapT = std::clamp((delta - ghostThresh) / (ghostThresh * 0.60f), 0.f, 1.f);
+                                const float snapT = std::clamp((delta - ghostThresh) / (ghostThresh * snapSpan), 0.f, 1.f);
                                 outVal += (rv - outVal) * snapT;
                             }
                             outTile[ly][lx] = static_cast<uint16_t>(
@@ -1052,7 +1056,8 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                         wienerBlendTile32(
                             ref_.data(), altPtr, w_, h_,
                             tileX0, tileY0, off, subFx, subFy,
-                            meta_, noise, params_.wienerC, mergedTile);
+                            meta_, noise, params_.wienerC,
+                            mode_ == CaptureMode::NIGHT, mergedTile);
 
                         const int32_t yEnd = std::min(h_, tileY0 + kTileSize);
                         const int32_t xEnd = std::min(w_, tileX0 + kTileSize);

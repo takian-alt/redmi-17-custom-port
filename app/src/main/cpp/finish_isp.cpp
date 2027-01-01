@@ -340,8 +340,10 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
     const float pWhite = sortedLuma[static_cast<size_t>(0.992f * (n - 1))];
     const float pAnchorHi = sortedLuma[static_cast<size_t>(0.920f * (n - 1))];
 
-    if (pWhite - pBlack > 0.10f) {
-        // Stronger black-point anchoring (cuts front-lens glare & backlit haze cleanly).
+    const bool isNight = (mode == CaptureMode::NIGHT);
+    if (pWhite - pBlack > (isNight ? 0.04f : 0.10f)) {
+        // Stronger black-point anchoring (cuts front-lens glare & backlit haze cleanly;
+        // in NIGHT mode pins bottom ~2.5% cleanly toward deep neutral black/navy).
         const float excess = std::max(0.f, pBlack - params.blackFloorTarget);
         if (meta.isFront) {
             if (meta.dehazeBlackShift > 1e-5f) {
@@ -354,8 +356,10 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                 const float maxAnchor = 0.11f + 0.05f * backlightRatio;
                 ts.blackAnchor = std::min(excess * anchorStrength, maxAnchor);
             }
+        } else if (isNight) {
+            ts.blackAnchor = std::min(excess * 0.96f, 0.095f);
         } else {
-            // Rear camera: keep proven black-point behavior intact (DO NOT REGRESS).
+            // Rear camera HDR+: keep proven black-point behavior intact (DO NOT REGRESS).
             ts.blackAnchor = std::min(excess * 0.88f, 0.085f);
         }
         ts.whiteScale = 1.f / std::max(0.45f, 1.f - ts.blackAnchor);
@@ -375,14 +379,13 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         }
     }
 
-    const bool isNight = (mode == CaptureMode::NIGHT);
-    const float maxAe = isNight ? 8.0f : (meta.isFront ? 5.0f : 3.8f);
-    const float maxGain = isNight ? 9.0f : (meta.isFront ? 6.4f : 5.2f);
+    const float maxAe = isNight ? 5.2f : (meta.isFront ? 5.0f : 3.8f);
+    const float maxGain = isNight ? 6.0f : (meta.isFront ? 6.4f : 5.2f);
     const double effLogMean = (roomLogCount >= static_cast<int64_t>(n / 4))
         ? (roomLogSum / static_cast<double>(roomLogCount))
         : (sumLogLuma / static_cast<double>(n));
     const float geomMean = std::max(
-        isNight ? 0.005f : 0.015f,
+        isNight ? 0.012f : 0.015f,
         std::pow(2.f, static_cast<float>(effLogMean)) - ts.blackAnchor);
 
     float baseGain = 1.0f;
@@ -1063,7 +1066,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float chromaMag = std::sqrt(uS * uS + vS * vS);
                     const float vibBoost = 1.f + params.vibrance * clamp01(1.f - chromaMag * 3.2f) * (1.f - 0.65f * skinMask);
                     const float darkChromaRoll = (mode == CaptureMode::NIGHT)
-                        ? (1.f - 0.58f * clamp01((0.18f - yS) / 0.15f))
+                        ? (1.f - 0.99f * clamp01((0.40f - yS) / 0.16f)) // Pure neutral dark sky; keeps lit signs/lamps colorful above yS=0.40
                         : (meta.isFront
                             ? (1.f - 0.62f * clamp01((0.20f - yS) / 0.15f))
                             : (1.f - 0.28f * clamp01((0.10f - yS) / 0.08f)));

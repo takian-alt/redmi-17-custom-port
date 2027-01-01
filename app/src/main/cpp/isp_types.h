@@ -296,23 +296,29 @@ inline ProfileParams getProfileParams(ColorProfile profile,
     }
 
     if (mode == CaptureMode::NIGHT) {
-        p.targetMidLuma += 0.026f;
-        p.shadowLiftStrength += 0.12f;
-        p.contrastStrength = std::max(1.26f, p.contrastStrength - 0.08f);
-        p.saturation = std::max(1.05f, p.saturation - 0.03f);
+        // R17_NIGHT_SIGNATURE: keep authentic night contrast (no "day-for-night" lavender-gray sky!).
+        // Lower targetMidLuma & shadow lift vs old +0.026/+0.12; pin bottom ~2.5% to deep neutral black.
+        p.targetMidLuma -= 0.020f;
+        p.shadowLiftStrength += 0.04f;
+        p.blackPercentile = 0.025f;
+        p.blackFloorTarget = 0.0008f;
+        p.contrastStrength = std::max(1.34f, p.contrastStrength - 0.04f);
+        p.saturation = std::max(1.03f, p.saturation - 0.04f);
+        p.highlightKnee = std::min(p.highlightKnee, 0.78f);
         p.clarityStrength *= 0.85f;
         p.sharpenStrength *= 0.90f;
         p.chromaDenoisePasses = 3;
-        p.chromaDenoiseSigma = std::max(p.chromaDenoiseSigma, isFront ? 0.072f : 0.048f);
-        if (isFront) {
-            p.shadowChromaSigma = std::max(p.shadowChromaSigma, 0.115f);
-        }
+        p.chromaDenoiseSigma = std::max(p.chromaDenoiseSigma, isFront ? 0.082f : 0.068f);
+        // Enable aggressive shadow-only Cb/Cr bilateral cleanup on BOTH rear & front in NIGHT mode
+        // so high-ISO red/blue read noise in flat dark skies stays neutral dark gray/black (zero lavender!).
+        p.shadowChromaSigma = std::max(p.shadowChromaSigma, isFront ? 0.125f : 0.110f);
         p.lumaDenoiseStrength *= isFront ? 1.35f : 1.55f;
         p.atrousLumaScale *= isFront ? 1.45f : 1.75f;
         p.wienerC = 1.4f;
     }
 
     // Continuous smooth lerp across ISO 100 -> 3200 (zero jarring step jumps).
+    // NIGHT keeps full noise-reduction tile acceptance while per-pixel ghostThresh handles walking pedestrians.
     p.mergeFactor = 380.f * noiseScale;
     p.mergeMinDist = 750.f * noiseScale;
     p.mergeMaxDist = 2900.f * noiseScale;

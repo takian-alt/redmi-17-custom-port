@@ -246,6 +246,28 @@ class AutoSceneController {
             return value.coerceIn(minVal, maxVal)
         }
 
+        /**
+         * Highlight-aware Night exposure boost multiplier.
+         * Reserves 2.5x-3.5x strictly for truly pitch-dark scenes; smoothly scales down to
+         * 1.2x-1.6x when lit streets/streetlamps are already present so roads never blow out white.
+         */
+        fun computeNightBoostMultiplier(
+            histogram: PreviewHistogramSample?,
+            prevIso: Int,
+        ): Double {
+            val baseBoost = if (prevIso >= 800) 3.5 else 2.5
+            if (histogram == null) return baseBoost
+            val clipPct = sanitize(histogram.clippedPct, 0f, 100f, 0f)
+            val upperHi = sanitize(histogram.upperHighlightLuma, 0f, 1f, 0f)
+            val meanLuma = sanitize(histogram.meanLuma, 0f, 1f, 0f)
+
+            val clipT = ((clipPct - 0.5f) / 4.5f).coerceIn(0f, 1f)
+            val hiT = ((upperHi - 0.72f) / 0.23f).coerceIn(0f, 1f)
+            val meanT = ((meanLuma - 0.14f) / 0.22f).coerceIn(0f, 1f)
+            val urbanT = max(clipT, max(hiT * 0.75f, meanT * 0.85f)).coerceIn(0f, 1f)
+            return (baseBoost + (1.25 - baseBoost) * urbanT.toDouble()).coerceIn(1.2, 3.5)
+        }
+
         /** Plain ASCII key=val;key=val string (avoids UTF-16 EXIF UNICODE prefix bugs). */
         fun buildTelemetryAscii(
             iso: Int,
