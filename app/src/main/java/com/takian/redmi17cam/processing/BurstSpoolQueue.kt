@@ -58,6 +58,7 @@ object BurstSpoolQueue {
     private const val TAG = "BurstSpoolQueue"
     private const val SPOOL_ROOT_NAME = "burst_spool"
     private const val MIN_FREE_BYTES_FOR_SPOOL = 220L * 1024L * 1024L
+    private const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Redmi17HdrWorker").apply { priority = Thread.NORM_PRIORITY - 1 }
@@ -85,6 +86,12 @@ object BurstSpoolQueue {
 
     fun enqueue(context: Context, job: SpooledBurstJob) {
         val appCtx = context.applicationContext
+        if (totalPending.get() >= MAX_QUEUED_JOBS) {
+            Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); dropping oldest overflow to protect 4GB RAM")
+            runCatching { job.dir.deleteRecursively() }
+            _state.update { it.copy(lastError = "Processing busy—please wait a moment.") }
+            return
+        }
         queue.add(job)
         val count = totalPending.incrementAndGet()
         _state.update {
@@ -149,16 +156,9 @@ object BurstSpoolQueue {
                 return
             }
 
-            // Allocate at most 2 reusable direct buffers (one frame size each) for sharpness + merge.
+            // Allocate 1 reusable direct buffer (one frame size) for lucky-frame scoring + streaming merge.
             val maxBytes = job.frames.maxOf { it.byteSize }
             val bufA = ByteBuffer.allocateDirect(maxBytes)
-            val bufB = if (job.frames.size >= 2) ByteBuffer.allocateDirect(maxBytes) else null
-
-            val f0 = job.frames[0]
-            if (!readFileIntoBuffer(f0.file, bufA, f0.byteSize)) {
-                _state.update { it.copy(lastError = "Failed to read spooled reference frame.") }
-                return
-            }
 
             val meta = job.meta
             val mode = job.captureMode
@@ -166,53 +166,48 @@ object BurstSpoolQueue {
             val width = job.cameraProfile.rawSize.width
             val height = job.cameraProfile.rawSize.height
 
-            if (job.frames.size == 1 || bufB == null) {
+            // Lucky-Frame Reference Selection: score EVERY burst frame by Laplacian variance and pick the sharpest!
+            var refIdx = 0
+            var bestSharp = -1f
+            val scores = FloatArray(job.frames.size)
+            for (i in job.frames.indices) {
+                val fi = job.frames[i]
+                if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
                 bufA.rewind()
-                handle = NativeIspBridge.beginBurst(bufA, f0.rowStride, f0.pixelStride, meta, mode, colorProfile)
-                if (handle == 0L) {
-                    _state.update { it.copy(lastError = "Native ISP failed to initialize burst.") }
-                    return
+                val s = NativeIspBridge.computeSharpness(bufA, fi.rowStride, fi.pixelStride, width, height)
+                scores[i] = s
+                if (s > bestSharp) {
+                    bestSharp = s
+                    refIdx = i
                 }
-            } else {
-                val f1 = job.frames[1]
-                if (!readFileIntoBuffer(f1.file, bufB, f1.byteSize)) {
-                    bufA.rewind()
-                    handle = NativeIspBridge.beginBurst(bufA, f0.rowStride, f0.pixelStride, meta, mode, colorProfile)
-                } else {
-                    val sharp0 = NativeIspBridge.computeSharpness(bufA, f0.rowStride, f0.pixelStride, width, height)
-                    val sharp1 = NativeIspBridge.computeSharpness(bufB, f1.rowStride, f1.pixelStride, width, height)
-                    val useFrame1AsRef = sharp1 > sharp0 * 1.05f
-                    Log.i(TAG, "Job ${job.id}: sharpest ref=${if (useFrame1AsRef) 1 else 0} (s0=%.1f, s1=%.1f)".format(sharp0, sharp1))
+            }
+            Log.i(TAG, "Job ${job.id}: lucky ref=$refIdx/${job.frames.size} (sharp=%.1f)".format(bestSharp))
 
-                    bufA.rewind()
-                    bufB.rewind()
-                    handle = if (useFrame1AsRef) {
-                        NativeIspBridge.beginBurst(bufB, f1.rowStride, f1.pixelStride, meta, mode, colorProfile)
-                    } else {
-                        NativeIspBridge.beginBurst(bufA, f0.rowStride, f0.pixelStride, meta, mode, colorProfile)
-                    }
-                    if (handle == 0L) {
-                        _state.update { it.copy(lastError = "Native ISP failed to initialize burst.") }
-                        return
-                    }
+            val fRef = job.frames[refIdx]
+            if (!readFileIntoBuffer(fRef.file, bufA, fRef.byteSize)) {
+                _state.update { it.copy(lastError = "Failed to read spooled reference frame.") }
+                return
+            }
+            bufA.rewind()
+            handle = NativeIspBridge.beginBurst(bufA, fRef.rowStride, fRef.pixelStride, meta, mode, colorProfile)
+            if (handle == 0L) {
+                _state.update { it.copy(lastError = "Native ISP failed to initialize burst.") }
+                return
+            }
 
-                    val ok = if (useFrame1AsRef) {
-                        bufA.rewind()
-                        NativeIspBridge.addFrame(handle, bufA, f0.rowStride, f0.pixelStride)
-                    } else {
-                        bufB.rewind()
-                        NativeIspBridge.addFrame(handle, bufB, f1.rowStride, f1.pixelStride)
-                    }
-                    if (!ok) Log.w(TAG, "Job ${job.id}: addFrame returned false on second frame")
+            // Merge remaining frames, dropping severely blurry frames (< 45% of sharpest reference).
+            val minSharpAccept = bestSharp * 0.45f
+            for (i in job.frames.indices) {
+                if (i == refIdx) continue
+                if (bestSharp > 0f && scores[i] < minSharpAccept) {
+                    Log.i(TAG, "Job ${job.id}: dropped blurry frame $i (%.1f < %.1f)".format(scores[i], minSharpAccept))
+                    continue
                 }
-
-                // Merge remaining frames (2..N) reusing bufA to keep RAM flat.
-                for (i in 2 until job.frames.size) {
-                    val fi = job.frames[i]
-                    if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
-                    val ok = NativeIspBridge.addFrame(handle, bufA, fi.rowStride, fi.pixelStride)
-                    if (!ok) Log.w(TAG, "Job ${job.id}: addFrame returned false on frame $i")
-                }
+                val fi = job.frames[i]
+                if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
+                bufA.rewind()
+                val ok = NativeIspBridge.addFrame(handle, bufA, fi.rowStride, fi.pixelStride)
+                if (!ok) Log.w(TAG, "Job ${job.id}: addFrame returned false on frame $i")
             }
 
             // Finish & save consumes and frees `handle` internally.

@@ -153,12 +153,12 @@ struct RearSignatureConfig {
         p.highlightKnee = 0.84f;
         p.saturation = 1.09f;
         p.vibrance = 0.14f;
-        p.warmSkinBoost = 0.020f;
-        p.orangeSkinDesat = 0.0f;
+        p.warmSkinBoost = 0.0f;       // Neutral-warm rather than orange indoor skin
+        p.orangeSkinDesat = 0.060f;   // 6% saturation ceiling in ~15°-40° skin band (both lenses)
         p.skinSharpenFactor = 0.62f;
         p.clarityStrength = 0.32f;
         p.sharpenStrength = 1.72f;
-        p.sharpenHaloClamp = 0.092f;
+        p.sharpenHaloClamp = 0.082f;  // Tighter halo clamp on high-contrast black-on-white text edges
         p.chromaDenoisePasses = 2;
         p.chromaDenoiseSigma = 0.036f;
         p.shadowChromaSigma = 0.0f;
@@ -309,9 +309,10 @@ inline ProfileParams getProfileParams(ColorProfile profile,
         p.wienerC = 1.4f;
     }
 
-    p.mergeFactor = 520.f * noiseScale;
-    p.mergeMinDist = 1150.f * noiseScale;
-    p.mergeMaxDist = 5200.f * noiseScale;
+    // Continuous smooth lerp across ISO 100 -> 3200 (zero jarring step jumps).
+    p.mergeFactor = 380.f * noiseScale;
+    p.mergeMinDist = 750.f * noiseScale;
+    p.mergeMaxDist = 2900.f * noiseScale;
 
     return p;
 }

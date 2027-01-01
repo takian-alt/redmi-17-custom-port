@@ -1177,7 +1177,8 @@ void testFrontOrangeSkinCastTrim() {
     const double satFront = static_cast<double>(rgbFront[cIdx] - rgbFront[cIdx + 2]);
     std::printf("  Skin (R-B): rear=%.1f, front=%.1f (reduction=%.1f%%)\n",
                 satRear, satFront, (1.0 - satFront / std::max(1.0, satRear)) * 100.0);
-    CHECK(satFront < satRear - 3.0, "expected front camera to trim orange skin cast vs rear");
+    // Both lenses now apply the 5%-8% skin-hue saturation trim; front remains slightly more neutral than rear.
+    CHECK(satRear <= 106.0 && satFront <= satRear, "expected both rear and front Signature to trim orange skin cast");
 }
 
 void testFrontFaceBacklitMidtoneLift() {
@@ -1256,6 +1257,84 @@ void testMandatoryHighlightGuardBothLenses() {
     }
 }
 
+void testWhiteCapOverheadHighlightNoPurple() {
+    std::printf("Running testWhiteCapOverheadHighlightNoPurple...\n");
+    constexpr int w = 128, h = 128;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    // Real Redmi 17 indoor WB + CCM (blue row = 2.324x!).
+    meta.wbGains[0] = 1.30f; meta.wbGains[1] = 1.00f; meta.wbGains[2] = 1.00f; meta.wbGains[3] = 1.92f;
+    meta.ccm[0] = 1.611f; meta.ccm[1] = -0.664f; meta.ccm[2] = 0.053f;
+    meta.ccm[3] = -0.285f; meta.ccm[4] = 1.414f; meta.ccm[5] = -0.129f;
+    meta.ccm[6] = -0.250f; meta.ccm[7] = -1.074f; meta.ccm[8] = 2.324f;
+    meta.isFront = false;
+    meta.highlightGuard = true;
+
+    // Overhead light on white cap: raw normalized ~0.72 (BELOW 0.84 raw sensor clipping!).
+    // Without post-WB/CCM neutralizer, WB*CCM pushes Blue to ~2.9 -> purple/magenta clipping.
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h, static_cast<uint16_t>(64 + 200));
+    for (int y = 32; y < 96; ++y) {
+        for (int x = 32; x < 96; ++x) {
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(64.f + 0.72f * 959.f));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "white cap finish failed");
+    const size_t i = (static_cast<size_t>(h / 2) * w + (w / 2)) * 3;
+    const int rg = std::abs(static_cast<int>(rgb[i + 0]) - static_cast<int>(rgb[i + 1]));
+    const int bg = std::abs(static_cast<int>(rgb[i + 2]) - static_cast<int>(rgb[i + 1]));
+    std::printf("  Overhead white cap RGB=(%u,%u,%u) |R-G|=%d |B-G|=%d\n",
+                rgb[i + 0], rgb[i + 1], rgb[i + 2], rg, bg);
+    CHECK(rg <= 16 && bg <= 16, "white cap clipped purple/magenta under overhead light!");
+}
+
+void testMovingHandGhostRejection() {
+    std::printf("Running testMovingHandGhostRejection...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 200;
+
+    // Frame 0 (reference): static scene + dark phone region in center.
+    std::vector<uint16_t> ref(static_cast<size_t>(w) * h, 400);
+    // Frame 1: bright moving hand sweeps over the center dark phone region.
+    std::vector<uint16_t> alt = ref;
+    for (int y = 96; y < 160; ++y) {
+        for (int x = 96; x < 160; ++x) {
+            ref[static_cast<size_t>(y) * w + x] = 180;
+            alt[static_cast<size_t>(y) * w + x] = 820;
+        }
+    }
+
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::HDR_PLUS, ColorProfile::SIGNATURE),
+          "ghost init failed");
+    CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2),
+          "ghost accumulate failed");
+    const auto merged = merger.finalize();
+
+    double centerSum = 0.0;
+    int cnt = 0;
+    for (int y = 112; y < 144; ++y) {
+        for (int x = 112; x < 144; ++x) {
+            centerSum += merged[static_cast<size_t>(y) * w + x];
+            ++cnt;
+        }
+    }
+    const double meanCenter = centerSum / cnt;
+    std::printf("  Moving hand center merged=%.1f (ref=180.0, alt=820.0)\n", meanCenter);
+    CHECK(meanCenter <= 210.0, "moving hand ghosted into dark reference region!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1288,6 +1367,8 @@ int main(int argc, char** argv) {
     testFrontOrangeSkinCastTrim();
     testFrontFaceBacklitMidtoneLift();
     testMandatoryHighlightGuardBothLenses();
+    testWhiteCapOverheadHighlightNoPurple();
+    testMovingHandGhostRejection();
     if (runBench) {
         bench4kMemory();
     }

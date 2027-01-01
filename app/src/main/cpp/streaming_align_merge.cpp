@@ -333,7 +333,7 @@ void wienerBlendTile32(const uint16_t* refPtr,
                     }
                     {
                         const float d0 = altDc0 - refDc0;
-                        const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 4.f);
+                        const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 0.65f);
                         altDct[0][0] = altDc0 + w0 * (refDc0 - altDc0);
                     }
 #else
@@ -341,7 +341,7 @@ void wienerBlendTile32(const uint16_t* refPtr,
                         for (int u = 0; u < 8; ++u) {
                             if (u == 0 && v == 0) {
                                 const float d0 = altDct[0][0] - refDct[0][0];
-                                const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 4.f);
+                                const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 0.65f);
                                 altDct[0][0] = altDct[0][0] + w0 * (refDct[0][0] - altDct[0][0]);
                                 continue;
                             }
@@ -355,12 +355,23 @@ void wienerBlendTile32(const uint16_t* refPtr,
 
                     dct8x8Inverse(altDct, outBlk);
 
+                    // Per-pixel ghost guard: moving hands, mouths, and blinking eyes snap cleanly back
+                    // to the sharpest reference frame (eliminates translucent double-exposure ghosting).
+                    const float ghostThresh = std::max(0.032f * range, 3.8f * std::sqrt(varDct));
                     for (int by = 0; by < 8; ++by) {
                         const int ly = baseLy + by * 2;
                         for (int bx = 0; bx < 8; ++bx) {
                             const int lx = baseLx + bx * 2;
+                            const float rv = refBlk[by][bx];
+                            const float av = altBlk[by][bx];
+                            const float delta = std::abs(av - rv);
+                            float outVal = outBlk[by][bx];
+                            if (delta > ghostThresh) {
+                                const float snapT = std::clamp((delta - ghostThresh) / (ghostThresh * 0.60f), 0.f, 1.f);
+                                outVal += (rv - outVal) * snapT;
+                            }
                             outTile[ly][lx] = static_cast<uint16_t>(
-                                std::clamp(std::lround(outBlk[by][bx]), 0L, 65535L));
+                                std::clamp(std::lround(outVal), 0L, 65535L));
                         }
                     }
                 }

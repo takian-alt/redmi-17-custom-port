@@ -101,6 +101,11 @@ class Camera2BurstController(
     private var tapFocusActive: Boolean = false
     private var pendingAfRunnable: Runnable? = null
 
+    // MediaTek HAL clamping verification: detect if front manual shutter/ISO gets silently clamped.
+    private var lastRequestedManualExpNs: Long = 0L
+    private var lastRequestedManualIso: Int = 0
+    @Volatile private var frontManualHalClamped: Boolean = false
+
     // Watchdog prevents hanging forever if MediaTek HAL drops burst frames under backpressure.
     private var burstWatchdog: Runnable? = null
 
@@ -519,6 +524,19 @@ class Camera2BurstController(
                         if (ts != null) {
                             burstResultsByTimestamp[ts] = result
                         }
+                        // Verify actual CaptureResult against requested manual exposure (defeat MediaTek silent clamping).
+                        if (profile.isFront && lastRequestedManualExpNs > 0L) {
+                            val actualExp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                            val actualIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                            val expClamped = actualExp > 0L && actualExp < (lastRequestedManualExpNs * 0.72).toLong()
+                            val isoClamped = actualIso > 0 && actualIso < (lastRequestedManualIso * 0.72).toInt()
+                            if (expClamped || isoClamped) {
+                                frontManualHalClamped = true
+                                Log.w(TAG, "Front HAL silently clamped manual AE: req=${lastRequestedManualExpNs/1_000_000}ms/ISO$lastRequestedManualIso got=${actualExp/1_000_000}ms/ISO$actualIso — falling back to AE_ON+maxEV")
+                            }
+                            lastRequestedManualExpNs = 0L
+                            lastRequestedManualIso = 0
+                        }
                         if (bestBurstResult == null) {
                             bestBurstResult = result
                         }
@@ -679,11 +697,11 @@ class Camera2BurstController(
             )
         }
 
-        // Default center-weighted AF region when no tap-to-focus is active (avoids close bottom-edge lock).
+        // Default center 40% AF region when no tap-to-focus is active (avoids close bottom-edge lock).
         if (!tapFocusActive && profile.hasAutoFocus && profile.maxAfRegions > 0) {
             val arr = profile.activeArray
-            val halfW = (arr.width() * 0.22f).roundToInt()
-            val halfH = (arr.height() * 0.22f).roundToInt()
+            val halfW = (arr.width() * 0.20f).roundToInt()
+            val halfH = (arr.height() * 0.20f).roundToInt()
             val cx = arr.centerX()
             val cy = arr.centerY()
             val centerAf = Rect(
@@ -779,6 +797,7 @@ class Camera2BurstController(
                 val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
                 return
             }
@@ -787,7 +806,8 @@ class Camera2BurstController(
         // Front camera HDR+ low-light override: MediaTek AE caps shutter around ~1/30s in dim backlit
         // rooms, leaving faces ~1 EV darker than Stock. Smoothly lerp boost (1.0x -> 2.25x across ISO 350..900)
         // and snap manual shutter to 10ms multiples (max 60ms) for 50 Hz anti-banding (zero LED flicker stripes).
-        if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0) {
+        // If MediaTek HAL previously clamped manual exposure, skip to AE_ON + max EV compensation fallback below.
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0 && !frontManualHalClamped) {
             val prevResult = latestPreviewResult
             val expRange = profile.exposureRangeNs
             val isoRange = profile.isoRange
@@ -811,14 +831,41 @@ class Camera2BurstController(
                 }
                 val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
                 val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+                lastRequestedManualExpNs = targetExp
+                lastRequestedManualIso = targetIso
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                return
+            }
+        }
+
+        // Rear camera motion-aware shutter priority: when a face is detected in normal/indoor light,
+        // cap shutter <= 1/60s (16.7ms) and raise ISO proportionally to eliminate talking/hand-motion blur.
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && !profile.isFront && currentEvIndex == 0) {
+            val prevResult = latestPreviewResult
+            val faces = prevResult?.get(CaptureResult.STATISTICS_FACES)
+            val hasFace = faces != null && faces.isNotEmpty()
+            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val expRange = profile.exposureRangeNs
+            val isoRange = profile.isoRange
+            if (hasFace && prevExp > 16_700_000L && prevIso in 50..1600 && expRange != null && isoRange != null) {
+                val targetExp = 16_666_667L.coerceIn(expRange.lower, expRange.upper)
+                val targetIso = ((prevExp.toDouble() * prevIso.toDouble()) / targetExp.toDouble())
+                    .roundToInt()
+                    .coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
                 return
             }
         }
 
         builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+        builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ)
         if (isBurst) {
             builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
@@ -837,6 +884,7 @@ class Camera2BurstController(
             val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
             val biasEv = when {
                 profile.isFront && isBrightDaylight -> -0.5f
+                profile.isFront && frontManualHalClamped && isDimFront -> 1.67f // HAL clamp fallback: +1.67 EV
                 isDimFront -> 0.67f
                 profile.isFront -> 0.25f
                 isBrightDaylight -> -1.0f
@@ -945,6 +993,6 @@ class Camera2BurstController(
     companion object {
         private const val TAG = "Redmi17Cam"
         private const val BURST_WATCHDOG_MS = 2500L
-        private const val AF_SETTLE_TIMEOUT_MS = 400L
+        private const val AF_SETTLE_TIMEOUT_MS = 350L
     }
 }

@@ -150,6 +150,32 @@ inline float orangeSkinBandWeight(float r, float g, float b) {
     return up * dn * satGate;
 }
 
+// Outdoor nature safeguard: caps radioactive/neon yellow-green foliage saturation (75°-140° HSV).
+inline float foliageSaturationTrim(float r, float g, float b) {
+    float hue = 0.f, sat = 0.f;
+    rgbToHueSat(clamp01(r), clamp01(g), clamp01(b), hue, sat);
+    if (sat < 0.42f) return 1.f;
+    const float up = clamp01((hue - 68.f) / 10.f);
+    const float dn = clamp01((148.f - hue) / 12.f);
+    const float w = up * dn * clamp01((sat - 0.42f) / 0.25f);
+    return 1.f - 0.14f * w;
+}
+
+// Outdoor sky safeguard: prevents bright blue skies from drifting cyan/teal in highlights.
+inline void clampSkyCyanDrift(float& r, float& g, float& b, float luma) {
+    if (luma < 0.55f || b <= r || b <= 0.45f) return;
+    float hue = 0.f, sat = 0.f;
+    rgbToHueSat(clamp01(r), clamp01(g), clamp01(b), hue, sat);
+    if (hue >= 182.f && hue <= 222.f && sat > 0.12f) {
+        const float w = clamp01((luma - 0.55f) / 0.30f) *
+                        clamp01((hue - 182.f) / 10.f) *
+                        clamp01((222.f - hue) / 10.f);
+        // Pull excess green slightly back down toward neutral-blue so sky stays rich sky-blue, not cyan.
+        const float gTarget = g - (g - r) * (0.28f * w);
+        g = std::max(r, gTarget);
+    }
+}
+
 // Smooth perceptual YCbCr skin-tone detector calibrated across diverse skin tones
 // (South Asian, fair, olive, and deep tones). Returns [0, 1].
 inline float estimateSkinMask(float yS, float uS, float vS) {
@@ -328,10 +354,14 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             const float avgR = static_cast<float>(neutR / neutCount);
             const float avgG = static_cast<float>(neutG / neutCount);
             const float avgB = static_cast<float>(neutB / neutCount);
+            // Mixed-lighting AWB guard: dampen extreme AWB swings when a face is detected so
+            // cool windows don't turn skin blue and warm lamps don't turn skin orange.
+            const float awbGain = meta.hasFace ? 0.42f : 0.72f;
+            const float maxSwing = meta.hasFace ? 0.07f : 0.12f;
             const float rawNudgeR = std::clamp(avgG / std::max(1e-4f, avgR), 0.85f, 1.18f);
             const float rawNudgeB = std::clamp(avgG / std::max(1e-4f, avgB), 0.85f, 1.18f);
-            ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * 0.72f, 0.88f, 1.12f);
-            ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * 0.72f, 0.88f, 1.12f);
+            ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * awbGain, 1.f - maxSwing, 1.f + maxSwing);
+            ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * awbGain, 1.f - maxSwing, 1.f + maxSwing);
         }
     }
 
@@ -659,13 +689,13 @@ bool runFinishIsp(const uint16_t* mergedBayer,
 
                     const float lsc = sampleLscGain(meta.lsc, x, gy, w, h, colorIdx);
                     // PRE-WB Highlight Reconstruction (Mandatory on BOTH front & rear lenses):
-                    // When a raw Bayer site nears sensor saturation (> 0.84 with guard, or > 0.94 always),
+                    // When a raw Bayer site nears sensor saturation (> 0.82 with guard, or > 0.90 always),
                     // smoothly desaturate WB/LSC gains toward neutral so highlights roll off to clean white
-                    // and never clip to pink/magenta.
+                    // and never clip to pink/magenta/purple.
                     float wbMul = wbEffective[colorIdx];
                     float effLsc = lsc;
-                    const float hlStart = meta.highlightGuard ? 0.84f : 0.94f;
-                    const float hlSpan = meta.highlightGuard ? 0.12f : 0.05f;
+                    const float hlStart = meta.highlightGuard ? 0.82f : 0.90f;
+                    const float hlSpan = meta.highlightGuard ? 0.13f : 0.06f;
                     if (norm > hlStart) {
                         const float hlT = clamp01((norm - hlStart) / hlSpan);
                         wbMul = wbMul + (1.f - wbMul) * hlT;
@@ -801,20 +831,19 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         gSdr *= sc;
                         bSdr *= sc;
                         const float rawHere = normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange);
-                        if (meta.highlightGuard || rawHere > 0.94f) {
-                            const float hiLuma = 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr;
-                            const float hlStart = meta.highlightGuard ? 0.84f : 0.94f;
-                            const float hlSpan = meta.highlightGuard ? 0.12f : 0.05f;
-                            // Detect clipped channel ratios -> roll smoothly to clean white (zero pink/magenta!).
-                            const float clipDesat = clamp01((rawHere - hlStart) / hlSpan);
-                            const float lumaDesat = meta.highlightGuard
-                                ? (clamp01((maxCh - 0.90f) * 0.65f) * 0.70f)
-                                : 0.f;
-                            const float desat = std::max(clipDesat, lumaDesat);
-                            rSdr += (hiLuma - rSdr) * desat;
-                            gSdr += (hiLuma - gSdr) * desat;
-                            bSdr += (hiLuma - bSdr) * desat;
-                        }
+                        // Global Post-WB/CCM Highlight Neutralizer (catches indoor overhead lights on white caps/walls
+                        // where raw Bayer is 0.60-0.83 but WB*CCM pushes Blue/Red past 1.0 into purple/magenta!).
+                        const float hiLuma = 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr;
+                        const float hlStart = meta.highlightGuard ? 0.82f : 0.90f;
+                        const float hlSpan = meta.highlightGuard ? 0.13f : 0.06f;
+                        const float clipDesat = clamp01((rawHere - hlStart) / hlSpan);
+                        const float wbCcmDesat = (rawHere > 0.62f && hiLuma > 0.25f)
+                            ? (clamp01((maxCh - 0.80f) / 0.20f) * 0.96f)
+                            : (clamp01((maxCh - 0.92f) / 0.45f) * 0.85f);
+                        const float desat = std::max(clipDesat, wbCcmDesat);
+                        rSdr += (hiLuma - rSdr) * desat;
+                        gSdr += (hiLuma - gSdr) * desat;
+                        bSdr += (hiLuma - bSdr) * desat;
                     }
 
                     if (wantGainmap && ly >= kHaloRows && ly < bufH - kHaloRows) {
@@ -1026,15 +1055,31 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     uS *= satMul;
                     vS *= satMul;
 
-                    // Front-camera orange skin-cast trim: reduce saturation in ~15°-40° HSV band by 5%-8%.
+                    // Skin-hue saturation ceiling (both lenses: ~15°-40° HSV trimmed 5%-8%)
+                    // + outdoor yellow-green foliage cap (75°-140° HSV) + blue-sky cyan-drift guard.
+                    float rTmp = 0.f, gTmp = 0.f, bTmp = 0.f;
+                    yuvToRgb(yS, uS, vS, rTmp, gTmp, bTmp);
                     if (params.orangeSkinDesat > 0.001f) {
-                        float rTmp = 0.f, gTmp = 0.f, bTmp = 0.f;
-                        yuvToRgb(yS, uS, vS, rTmp, gTmp, bTmp);
                         const float bandW = orangeSkinBandWeight(rTmp, gTmp, bTmp);
                         if (bandW > 0.01f) {
                             const float trim = 1.f - params.orangeSkinDesat * bandW;
                             uS *= trim;
                             vS *= trim;
+                        }
+                    }
+                    const float folTrim = foliageSaturationTrim(rTmp, gTmp, bTmp);
+                    if (folTrim < 0.999f) {
+                        uS *= folTrim;
+                        vS *= folTrim;
+                    }
+                    if (yS >= 0.55f) {
+                        float rSky = 0.f, gSky = 0.f, bSky = 0.f;
+                        yuvToRgb(yS, uS, vS, rSky, gSky, bSky);
+                        const float gBefore = gSky;
+                        clampSkyCyanDrift(rSky, gSky, bSky, yS);
+                        if (gSky != gBefore) {
+                            float yN = 0.f;
+                            rgbToYuv(rSky, gSky, bSky, yN, uS, vS);
                         }
                     }
 
