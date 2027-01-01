@@ -255,6 +255,10 @@ class PhotoProcessor(private val context: Context) {
                     "%.6f".format(Locale.US, meta.exposureTimeNs / 1_000_000_000.0)
                 )
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                if (meta.telemetryComment.isNotEmpty()) {
+                    // Plain ASCII key=val;key=val written in the same background pass (no orientation side effects).
+                    exif.setAttribute(ExifInterface.TAG_USER_COMMENT, meta.telemetryComment)
+                }
                 exif.saveAttributes()
             }
             values.clear()

@@ -90,6 +90,7 @@ data class FrameCaptureMeta(
     val zoomRatio: Float = 1.0f,
     val hasFace: Boolean = false,
     val faceRect: FloatArray = FloatArray(4), // normalized [x0, y0, x1, y1] in raw sensor coords
+    val telemetryComment: String = "",        // Plain ASCII EXIF TAG_USER_COMMENT
     val focalLengthMm: Float,
     val apertureFNumber: Float,
     val captureResult: TotalCaptureResult?,

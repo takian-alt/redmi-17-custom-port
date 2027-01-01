@@ -5,6 +5,10 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
@@ -62,6 +66,24 @@ class Camera2BurstController(
 
     private val appContext = context.applicationContext
     private val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val autoScene = AutoSceneController()
+    private val motionSensor: Sensor? =
+        sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+    private var motionListenerRegistered: Boolean = false
+    private val motionListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val v = event.values
+            if (v.size >= 3) {
+                val mag = kotlin.math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+                autoScene.recordMotionSample(System.currentTimeMillis(), mag)
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+    @Volatile private var activeAutoPlan: AutoScenePlan = AutoScenePlan()
+    @Volatile private var latestHistogramSample: PreviewHistogramSample? = null
     val cameras: List<CameraDeviceProfile> = CameraCharacteristicsHelper.discoverCameras(cameraManager)
 
     private var backgroundThread: HandlerThread? = null
@@ -127,9 +149,11 @@ class Camera2BurstController(
         if (backgroundThread != null) return
         backgroundThread = HandlerThread("Redmi17Cam2").also { it.start() }
         backgroundHandler = Handler(backgroundThread!!.looper)
+        registerMotionSensor()
     }
 
     fun stopThread() {
+        unregisterMotionSensor()
         closeCamera()
         backgroundThread?.quitSafely()
         try {
@@ -141,6 +165,27 @@ class Camera2BurstController(
     }
 
     @SuppressLint("MissingPermission")
+    private fun registerMotionSensor() {
+        if (motionListenerRegistered || sensorManager == null || motionSensor == null) return
+        runCatching {
+            motionListenerRegistered = sensorManager.registerListener(
+                motionListener,
+                motionSensor,
+                SensorManager.SENSOR_DELAY_UI,
+            )
+        }
+    }
+
+    private fun unregisterMotionSensor() {
+        if (!motionListenerRegistered || sensorManager == null) return
+        runCatching { sensorManager.unregisterListener(motionListener) }
+        motionListenerRegistered = false
+    }
+
+    fun updatePreviewHistogram(sample: PreviewHistogramSample) {
+        latestHistogramSample = sample
+    }
+
     fun openCamera(surfaceTexture: SurfaceTexture, isFront: Boolean) {
         startThread()
         val handler = backgroundHandler ?: return
@@ -461,12 +506,34 @@ class Camera2BurstController(
         val prevIso = prev?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
         val prevExpNs = prev?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
         val isBrightDaylight = (prevIso < 200 && prevExpNs < 8_333_333L)
+        val previewFaces = prev?.get(CaptureResult.STATISTICS_FACES)
+        val bestFace = previewFaces?.maxByOrNull { it.score }
+        val faceAreaFrac = if (bestFace?.bounds != null) {
+            val aw = profile.activeArray.width().coerceAtLeast(1).toFloat()
+            val ah = profile.activeArray.height().coerceAtLeast(1).toFloat()
+            (bestFace.bounds.width().toFloat() * bestFace.bounds.height().toFloat()) / (aw * ah)
+        } else {
+            0f
+        }
+        autoScene.updateFaceState(bestFace != null, faceAreaFrac)
+        val plan = autoScene.buildPlan(
+            isFront = profile.isFront,
+            manualEvIndex = currentEvIndex,
+            isManualNight = (mode == CaptureMode.NIGHT),
+            hasMotionSensor = (motionSensor != null),
+            nowMs = System.currentTimeMillis(),
+            histogram = latestHistogramSample,
+            faceCount = previewFaces?.size ?: 0,
+            previewIso = prevIso,
+            previewExpNs = prevExpNs,
+        )
+        activeAutoPlan = plan
 
         val numFrames = when {
             frameCountOverride in 2..12 -> frameCountOverride
             mode == CaptureMode.HDR_PLUS && isBrightDaylight -> 4 // High SNR in daylight -> 33% faster!
-            profile.isFront -> mode.defaultFrontFrames
-            else -> mode.defaultBackFrames
+            profile.isFront -> (mode.defaultFrontFrames + plan.burstFrameDelta).coerceAtMost(8)
+            else -> (mode.defaultBackFrames + plan.burstFrameDelta).coerceAtMost(10)
         }
 
         val jobId = "b_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
@@ -631,7 +698,7 @@ class Camera2BurstController(
             highlightGuard = activeBurstHighlightGuard,
             detailPreset = activeBurstDetailPreset,
             zoomRatio = activeBurstZoomRatio,
-        )
+        ).copy(telemetryComment = activeAutoPlan.telemetryAscii)
         val jobId = activeBurstJobId
         val finishedMode = activeBurstMode
         val finishedColor = activeBurstColorProfile
@@ -924,7 +991,7 @@ class Camera2BurstController(
             val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
             val isDimFront = profile.isFront && (prevIso >= 250 || prevExpNs >= 16_000_000L)
             val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
-            val biasEv = when {
+            val baseBiasEv = when {
                 profile.isFront && isBrightDaylight -> -0.5f
                 profile.isFront && frontManualHalClamped && isDimFront -> 1.67f // HAL clamp fallback: +1.67 EV
                 isDimFront -> 0.67f
@@ -932,6 +999,8 @@ class Camera2BurstController(
                 isBrightDaylight -> -1.0f
                 else -> -0.33f
             }
+            val autoEvDelta = if (currentEvIndex == 0) activeAutoPlan.highlightEvBias else 0f
+            val biasEv = (baseBiasEv + autoEvDelta).coerceIn(-2.0f, 2.0f)
             evIdx += (biasEv / step).roundToInt()
         }
         builder.set(

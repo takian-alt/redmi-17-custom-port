@@ -198,6 +198,7 @@ object BurstSpoolQueue {
             val fRef = job.frames[refIdx]
             // Match exact CaptureResult metadata to the chosen lucky reference frame when available!
             fRef.captureResult?.let { refResult ->
+                val prevComment = meta.telemetryComment
                 meta = CameraCharacteristicsHelper.buildFrameMeta(
                     profile = job.cameraProfile,
                     result = refResult,
@@ -207,7 +208,14 @@ object BurstSpoolQueue {
                     highlightGuard = meta.highlightGuard,
                     detailPreset = meta.detailPreset,
                     zoomRatio = meta.zoomRatio,
-                ).copy(rotationDeg = meta.rotationDeg)
+                ).copy(
+                    rotationDeg = meta.rotationDeg,
+                    telemetryComment = if (prevComment.isNotEmpty()) {
+                        prevComment.replace(Regex("refIdx=\\d+"), "refIdx=$refIdx")
+                    } else {
+                        ""
+                    },
+                )
             }
             if (!readFileIntoBuffer(fRef.file, bufA, fRef.byteSize)) {
                 _state.update { it.copy(lastError = "Failed to read spooled reference frame.") }
