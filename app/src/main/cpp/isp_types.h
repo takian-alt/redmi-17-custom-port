@@ -41,86 +41,99 @@ struct FrameMetadata {
 };
 
 struct ProfileParams {
-    float targetMidLuma;      // Linear middle-gray exposure target (0.115-0.135 for rich natural depth)
-    float shadowLiftStrength; // Local shadow recovery strength (moderate! prevents milky gray shadows)
+    float targetMidLuma;      // Linear middle-gray exposure target
+    float shadowLiftStrength; // Local shadow recovery strength (moderate, prevents milky fog)
     float wbBiasR;            // Profile red WB multiplier
     float wbBiasG;            // Profile green WB multiplier
     float wbBiasB;            // Profile blue WB multiplier
     float contrastStrength;   // Global S-curve contrast strength
-    float blackPercentile;    // Lower percentile anchored softly to black target (kills haze)
-    float blackFloorTarget;   // Target linear value for blackPercentile (0.004-0.010)
-    float highlightKnee;      // Soft shoulder start in linear RGB (0.78-0.86)
+    float blackPercentile;    // Lower percentile anchored softly to deep black target
+    float blackFloorTarget;   // Target linear value for blackPercentile
+    float highlightKnee;      // Soft filmic shoulder start in linear RGB
     float saturation;         // Post-CCM perceptual chroma multiplier
-    float vibrance;           // Gentle saturation boost aimed at muted colors
-    float warmSkinBoost;      // Subtle skin warmth (iPhone profile)
-    float clarityStrength;    // Mid-frequency micro-contrast (texture depth like Pixel/OPTIK)
+    float vibrance;           // Selective saturation boost for muted tones (foliage/sky/fabrics)
+    float warmSkinBoost;      // Subtle healthy skin-tone warmth
+    float skinSharpenFactor;  // Reduces harsh sharpening on flat skin while keeping eyes/hair crisp
+    float clarityStrength;    // Mid-frequency micro-contrast (texture depth)
     float sharpenStrength;    // Fine-detail Y-channel unsharp mask strength
     float sharpenHaloClamp;   // Max per-pixel sharpen delta in [0, 1]
     int chromaDenoisePasses;  // Perceptual YUV chroma denoise passes
     float chromaDenoiseSigma; // Range sigma in perceptual sRGB YUV space
-    float mergeMinDist;       // Temporal L1 below which weight = 1.0 (in 16-bit normalized l0 units)
-    float mergeMaxDist;       // Temporal L1 above which tile is strictly rejected (zero ghost/blocks!)
+    float mergeMinDist;       // Temporal L1 below which weight = 1.0 (16-bit normalized l0)
+    float mergeMaxDist;       // Temporal L1 above which tile is rejected
     float mergeFactor;        // Temporal weight falloff elongation
 };
 
-inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, int32_t iso) {
+inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, int32_t iso, bool isFront = false) {
     // ISO-adaptive noise tolerance for temporal merging.
     const float isoNorm = std::clamp((static_cast<float>(iso) - 100.f) / 1600.f, 0.f, 2.5f);
     const float noiseScale = 1.f + isoNorm * 0.90f;
 
     ProfileParams p{};
     if (profile == ColorProfile::PIXEL) {
-        p.targetMidLuma = 0.130f;
-        p.shadowLiftStrength = 0.22f;
-        p.wbBiasR = 0.99f;
-        p.wbBiasG = 1.00f;
-        p.wbBiasB = 1.015f;
-        p.contrastStrength = 1.38f;
+        // Google Pixel look: clean neutral whites (fixed cool cast!), rich blacks, crisp micro-contrast,
+        // vibrant sky & foliage, natural healthy skin tones.
+        p.targetMidLuma = 0.135f;
+        p.shadowLiftStrength = 0.18f;
+        p.wbBiasR = 1.015f;
+        p.wbBiasG = 0.995f;
+        p.wbBiasB = 0.965f;
+        p.contrastStrength = 1.46f;
         p.blackPercentile = 0.006f;
-        p.blackFloorTarget = 0.006f;
-        p.highlightKnee = 0.82f;
-        p.saturation = 1.12f;
-        p.vibrance = 0.14f;
-        p.warmSkinBoost = 0.00f;
-        p.clarityStrength = 0.28f;
-        p.sharpenStrength = 1.55f;
-        p.sharpenHaloClamp = 0.09f;
+        p.blackFloorTarget = 0.003f;
+        p.highlightKnee = 0.85f;
+        p.saturation = 1.13f;
+        p.vibrance = 0.16f;
+        p.warmSkinBoost = 0.012f;
+        p.skinSharpenFactor = 0.58f;
+        p.clarityStrength = 0.30f;
+        p.sharpenStrength = 1.60f;
+        p.sharpenHaloClamp = 0.095f;
         p.chromaDenoisePasses = 1;
         p.chromaDenoiseSigma = 0.032f;
     } else { // ColorProfile::IPHONE
-        p.targetMidLuma = 0.125f;
-        p.shadowLiftStrength = 0.18f;
-        p.wbBiasR = 1.015f;
-        p.wbBiasG = 1.00f;
-        p.wbBiasB = 0.985f;
-        p.contrastStrength = 1.28f;
+        // Apple iPhone look: warm-natural whites & cream walls, flattering skin tones,
+        // matched bright highlight headroom, rich shadows, smooth natural detail.
+        p.targetMidLuma = 0.138f;
+        p.shadowLiftStrength = 0.16f;
+        p.wbBiasR = 1.035f;
+        p.wbBiasG = 0.995f;
+        p.wbBiasB = 0.945f;
+        p.contrastStrength = 1.40f;
         p.blackPercentile = 0.006f;
-        p.blackFloorTarget = 0.008f;
-        p.highlightKnee = 0.78f;
-        p.saturation = 1.09f;
-        p.vibrance = 0.12f;
-        p.warmSkinBoost = 0.022f;
-        p.clarityStrength = 0.22f;
-        p.sharpenStrength = 1.25f;
-        p.sharpenHaloClamp = 0.075f;
+        p.blackFloorTarget = 0.004f;
+        p.highlightKnee = 0.86f;
+        p.saturation = 1.11f;
+        p.vibrance = 0.14f;
+        p.warmSkinBoost = 0.026f;
+        p.skinSharpenFactor = 0.48f;
+        p.clarityStrength = 0.25f;
+        p.sharpenStrength = 1.42f;
+        p.sharpenHaloClamp = 0.085f;
         p.chromaDenoisePasses = 1;
-        p.chromaDenoiseSigma = 0.030f;
+        p.chromaDenoiseSigma = 0.032f;
+    }
+
+    // Front selfie camera (8 MP BGGR, fixed focus): flatter faces gracefully without harsh pore grit.
+    if (isFront) {
+        p.shadowLiftStrength += 0.05f;
+        p.clarityStrength *= 0.72f;
+        p.sharpenStrength *= 0.82f;
+        p.skinSharpenFactor *= 0.85f;
+        p.chromaDenoiseSigma *= 1.15f;
     }
 
     if (mode == CaptureMode::NIGHT) {
-        p.targetMidLuma += 0.028f;
-        p.shadowLiftStrength += 0.14f;
-        p.contrastStrength = std::max(1.18f, p.contrastStrength - 0.10f);
-        p.saturation = std::max(1.04f, p.saturation - 0.04f);
+        p.targetMidLuma += 0.026f;
+        p.shadowLiftStrength += 0.12f;
+        p.contrastStrength = std::max(1.24f, p.contrastStrength - 0.10f);
+        p.saturation = std::max(1.06f, p.saturation - 0.04f);
         p.clarityStrength *= 0.80f;
         p.sharpenStrength *= 0.85f;
         p.chromaDenoisePasses = 2;
         p.chromaDenoiseSigma = 0.045f;
     }
 
-    // Strict thresholds in 16-bit normalized [0, 65535] mean-L1 space (box_down2 layer 0).
-    // Tight enough to reject misaligned tiles cleanly (zero square blocks!), while still
-    // merging genuine noisy static tiles at ISO 400-3200.
     p.mergeFactor = 520.f * noiseScale;
     p.mergeMinDist = 1150.f * noiseScale;
     p.mergeMaxDist = 5200.f * noiseScale;
@@ -142,7 +155,6 @@ struct BurstStats {
     int32_t lastGlobalShiftY = 0;
 };
 
-// Utility to map a (x, y) Bayer site to color index: 0=R, 1=G0, 2=G1, 3=B.
 inline int bayerColorIndex(CfaPattern cfa, int x, int y) {
     const int idx = ((y & 1) << 1) | (x & 1);
     switch (cfa) {

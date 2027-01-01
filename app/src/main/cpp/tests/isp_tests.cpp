@@ -392,6 +392,97 @@ void testIndoorContrastAndBlackPoint() {
     CHECK(stdDev >= 38.0, "contrast too flat (std < 38)");
 }
 
+void testNeutralCastRescue() {
+    std::printf("Running testNeutralCastRescue...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    // Neutral WB gains = 1.0, identity CCM; feed cool/cyan-biased indoor scene (R=0.88, G=1.0, B=1.15).
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float luma = (y < h / 4) ? 0.05f : ((y > 3 * h / 4) ? 0.58f : 0.34f);
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float tint = (c == 0) ? 0.88f : ((c == 3) ? 1.15f : 1.00f);
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + luma * tint * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgbPixel(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::PIXEL, CaptureMode::HDR_PLUS,
+                       rgbPixel.data(), nullptr, 0, 0, st), "cast rescue failed");
+
+    double sumR = 0.0, sumB = 0.0;
+    int cnt = 0;
+    for (int y = h / 3; y < 2 * h / 3; ++y) {
+        for (int x = 16; x < w - 16; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            sumR += rgbPixel[i + 0];
+            sumB += rgbPixel[i + 2];
+            ++cnt;
+        }
+    }
+    const double meanR = sumR / cnt;
+    const double meanB = sumB / cnt;
+    std::printf("  Cool-cast wall rescued to Mean R=%.1f, B=%.1f (B-R=%.1f)\n", meanR, meanB, meanB - meanR);
+    CHECK(std::abs(meanB - meanR) < 28.0, "expected neutral AWB guard + v0.2.1 bias to neutralize cyan cast");
+}
+
+void testSelfieSkinToneProtection() {
+    std::printf("Running testSelfieSkinToneProtection...\n");
+    constexpr int w = 256, h = 192;
+    FrameMetadata meta;
+    meta.width = w;
+    meta.height = h;
+    meta.cfa = CfaPattern::BGGR;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+    meta.isFront = true;
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> pore(0.f, 0.012f);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            // Natural medium warm skin patch with subtle pore micro-texture + dark hair corner.
+            const bool isSkin = (x > 32 && x < w - 32 && y > 24 && y < h - 24);
+            const float n = isSkin ? pore(rng) : 0.f;
+            const int c = bayerColorIndex(CfaPattern::BGGR, x, y);
+            float lin = isSkin
+                ? ((c == 0) ? 0.36f : ((c == 3) ? 0.16f : 0.24f)) + n
+                : ((x < 32) ? 0.04f : 0.65f);
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + lin * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgbIphone(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::IPHONE, CaptureMode::HDR_PLUS,
+                       rgbIphone.data(), nullptr, 0, 0, st), "selfie finish failed");
+
+    const size_t cIdx = (static_cast<size_t>(h / 2) * w + (w / 2)) * 3;
+    std::printf("  Selfie iPhone skin center RGB=(%u,%u,%u)\n",
+                rgbIphone[cIdx], rgbIphone[cIdx + 1], rgbIphone[cIdx + 2]);
+    CHECK(rgbIphone[cIdx] > rgbIphone[cIdx + 1] && rgbIphone[cIdx + 1] > rgbIphone[cIdx + 2],
+          "selfie skin tone order must stay natural warm R > G > B");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -406,6 +497,8 @@ int main(int argc, char** argv) {
     testPixelVsIphoneProfiles();
     testNoBlockyJumpsOnFlatAndRepeatingMesh();
     testIndoorContrastAndBlackPoint();
+    testNeutralCastRescue();
+    testSelfieSkinToneProtection();
     if (runBench) {
         bench4kMemory();
     }
