@@ -1399,6 +1399,63 @@ void testFaceWeightedSharpnessSelector() {
     CHECK(sA > sB * 5.0f, "face-weighted sharpness should strongly prefer sharp face over sharp background");
 }
 
+void testHighlightMonotonicityRamp() {
+    std::printf("Running testHighlightMonotonicityRamp...\n");
+    constexpr int w = 256, h = 128;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::BGGR;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    // Unequal daylight WB gains + real Redmi 17 CCM (row 3 B = 2.324x).
+    meta.wbGains[0] = 1.30f; meta.wbGains[1] = 1.00f; meta.wbGains[2] = 1.00f; meta.wbGains[3] = 1.92f;
+    meta.ccm[0] = 1.611f; meta.ccm[1] = -0.664f; meta.ccm[2] = 0.053f;
+    meta.ccm[3] = -0.285f; meta.ccm[4] = 1.414f; meta.ccm[5] = -0.129f;
+    meta.ccm[6] = -0.250f; meta.ccm[7] = -1.074f; meta.ccm[8] = 2.324f;
+    meta.isFront = true;
+    meta.highlightGuard = true;
+
+    // Smooth horizontal linear ramp from 0.70 -> 1.20 (clamped to whiteLevel = 1023).
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float lin = 0.70f + (static_cast<float>(x) / static_cast<float>(w - 1)) * 0.50f;
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + lin * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "ramp finish failed");
+
+    const int midY = h / 2;
+    double prevLuma = -1.0;
+    double worstDrop = 0.0;
+    int worstDropX = -1;
+    int maxChromaSpike = 0;
+    for (int x = 8; x < w - 8; ++x) {
+        const size_t i = (static_cast<size_t>(midY) * w + x) * 3;
+        const double luma = 0.2126 * rgb[i] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+        const int rg = std::abs(static_cast<int>(rgb[i]) - static_cast<int>(rgb[i + 1]));
+        const int bg = std::abs(static_cast<int>(rgb[i + 2]) - static_cast<int>(rgb[i + 1]));
+        maxChromaSpike = std::max(maxChromaSpike, std::max(rg, bg));
+        if (prevLuma >= 0.0 && luma < prevLuma) {
+            const double drop = prevLuma - luma;
+            if (drop > worstDrop) {
+                worstDrop = drop;
+                worstDropX = x;
+            }
+        }
+        prevLuma = luma;
+    }
+    std::printf("  Highlight ramp: worstDrop=%.2f LSB (at x=%d), maxChromaNearClip=%d\n",
+                worstDrop, worstDropX, maxChromaSpike);
+    // Allow tiny <= 2.0 LSB rounding/demosaic wiggle, zero solarized gray-contour dips!
+    CHECK(worstDrop <= 2.0, "highlight ramp reversed/posterized (luminance dip > 2.0 LSB)!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1435,6 +1492,7 @@ int main(int argc, char** argv) {
     testMovingHandGhostRejection();
     testFlickerGainNormalizationMerge();
     testFaceWeightedSharpnessSelector();
+    testHighlightMonotonicityRamp();
     if (runBench) {
         bench4kMemory();
     }

@@ -193,7 +193,7 @@ struct FrontSignatureConfig {
         p.contrastStrength = 1.46f;  // Gentle filmic S-curve depth without crushing shadows
         p.blackPercentile = 0.016f;  // Pin darkest ~1.6% (1%-2% spec) to cut veiling glare
         p.blackFloorTarget = 0.0014f;
-        p.highlightKnee = 0.84f;
+        p.highlightKnee = 0.78f;     // Softer roll-off preserves bright cream/white clothing folds
         p.saturation = 1.06f;
         p.vibrance = 0.12f;
         p.warmSkinBoost = 0.0f;      // Disable orange warmth boost on front camera

@@ -34,6 +34,11 @@ inline float clamp01(float v) {
     return std::clamp(v, 0.f, 1.f);
 }
 
+inline float smoothstep(float edge0, float edge1, float x) {
+    const float t = clamp01((x - edge0) / std::max(1e-5f, edge1 - edge0));
+    return t * t * (3.f - 2.f * t);
+}
+
 // Fast monotonic exp(-x) for x >= 0 (cuts CPU À-Trous denoise time ~3x vs libm std::exp).
 inline float fastExpNeg(float x) {
     if (x >= 8.0f) return 0.f;
@@ -700,20 +705,19 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     }
 
                     const float lsc = sampleLscGain(meta.lsc, x, gy, w, h, colorIdx);
-                    // PRE-WB Highlight Reconstruction (Mandatory on BOTH front & rear lenses):
-                    // When a raw Bayer site nears sensor saturation (> 0.82 with guard, or > 0.90 always),
-                    // smoothly desaturate WB/LSC gains toward neutral so highlights roll off to clean white
-                    // and never clip to pink/magenta/purple.
-                    float wbMul = wbEffective[colorIdx];
-                    float effLsc = lsc;
-                    const float hlStart = meta.highlightGuard ? 0.82f : 0.90f;
-                    const float hlSpan = meta.highlightGuard ? 0.13f : 0.06f;
-                    if (norm > hlStart) {
-                        const float hlT = clamp01((norm - hlStart) / hlSpan);
-                        wbMul = wbMul + (1.f - wbMul) * hlT;
-                        effLsc = effLsc + (1.f - effLsc) * (hlT * 0.65f);
-                    }
-                    dst[x] = norm * effLsc * wbMul;
+                    // PRE-WB Highlight Guard (Mandatory on BOTH front & rear lenses):
+                    // Smooth, strictly monotonic ramp using smoothstep (never lets a brighter
+                    // linear pixel drop darker than a dimmer neighbor — eliminates solarized gray contours!).
+                    const float baseGain = lsc * wbEffective[colorIdx];
+                    const float hlStart = meta.highlightGuard ? 0.84f : 0.90f;
+                    const float hlT = smoothstep(hlStart, 0.99f, norm);
+                    // Target neutral gain floor guarantees monotonic output: never drops below hlStart * baseGain.
+                    const float rawWb = norm * baseGain;
+                    const float neutTarget = norm * std::max(1.f, lsc * 0.65f + 0.35f);
+                    const float blendVal = rawWb + (neutTarget - rawWb) * (hlT * 0.85f);
+                    // Enforce strict non-decreasing floor so brighter raw inputs never invert darker.
+                    const float monoFloor = std::min(norm, hlStart) * baseGain;
+                    dst[x] = std::max(monoFloor, blendVal);
                 }
             }
 
@@ -842,20 +846,20 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         rSdr *= sc;
                         gSdr *= sc;
                         bSdr *= sc;
-                        const float rawHere = normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange);
-                        // Global Post-WB/CCM Highlight Neutralizer (catches indoor overhead lights on white caps/walls
-                        // where raw Bayer is 0.60-0.83 but WB*CCM pushes Blue/Red past 1.0 into purple/magenta!).
+                        // Strictly continuous, smoothstep post-WB/CCM highlight neutralizer (uses demosaiced
+                        // smooth luminance — NO single-site Bayer reads and NO discontinuous if/else jumps!).
+                        // Prevents both jagged gray/white posterized contours AND white-cap purple/magenta clipping.
                         const float hiLuma = 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr;
-                        const float hlStart = meta.highlightGuard ? 0.82f : 0.90f;
-                        const float hlSpan = meta.highlightGuard ? 0.13f : 0.06f;
-                        const float clipDesat = clamp01((rawHere - hlStart) / hlSpan);
-                        const float wbCcmDesat = (rawHere > 0.62f && hiLuma > 0.25f)
-                            ? (clamp01((maxCh - 0.80f) / 0.20f) * 0.96f)
-                            : (clamp01((maxCh - 0.92f) / 0.45f) * 0.85f);
-                        const float desat = std::max(clipDesat, wbCcmDesat);
-                        rSdr += (hiLuma - rSdr) * desat;
-                        gSdr += (hiLuma - gSdr) * desat;
-                        bSdr += (hiLuma - bSdr) * desat;
+                        const float maxCam = std::max({rCam, gCam, bCam});
+                        const float desatRaw = smoothstep(0.82f, 1.05f, maxCam);
+                        const float desatHdr = smoothstep(params.highlightKnee, params.highlightKnee + 0.36f, maxCh);
+                        const float lumaGate = smoothstep(0.28f, 0.55f, hiLuma);
+                        const float desat = std::max(desatRaw, desatHdr * lumaGate) * 0.95f;
+                        // Preserve monotonic brightness during desaturation toward neutral white.
+                        const float targetW = std::max(hiLuma, (rSdr + gSdr + bSdr) * (1.f / 3.f) * 0.98f);
+                        rSdr += (targetW - rSdr) * desat;
+                        gSdr += (targetW - gSdr) * desat;
+                        bSdr += (targetW - bSdr) * desat;
                     }
 
                     if (wantGainmap && ly >= kHaloRows && ly < bufH - kHaloRows) {
@@ -1139,14 +1143,17 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     // eyes, eyebrows, hair, and clothing stay crisp while low-variance cheeks/forehead
                     // never look gritty.
                     float edgeMask = 1.f;
+                    float frontEdgeCrisp = 1.f;
                     if (meta.isFront) {
                         const float localGrad = std::max(std::abs(fine), std::abs(mid) * 0.65f);
                         edgeMask = 0.20f + 0.80f * clamp01((localGrad - 0.010f) / 0.035f);
+                        // Subtle +5% crispness strictly on strong hair/eyelash/fabric edges (never touches flat skin!).
+                        frontEdgeCrisp = 1.f + 0.05f * smoothstep(0.55f, 0.90f, edgeMask);
                     }
 
                     const float yEnh = clamp01(
                         y0 + mid * params.clarityStrength * claritySoft * (meta.isFront ? edgeMask : 1.f) +
-                        fine * params.sharpenStrength * skinSoft * edgeMask * (0.45f + 0.55f * shadowGate));
+                        fine * params.sharpenStrength * frontEdgeCrisp * skinSoft * edgeMask * (0.45f + 0.55f * shadowGate));
 
                     float r = 0.f, g = 0.f, b = 0.f;
                     yuvToRgb(yEnh, uS, vS, r, g, b);
