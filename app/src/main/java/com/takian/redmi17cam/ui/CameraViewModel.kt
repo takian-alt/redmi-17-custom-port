@@ -220,6 +220,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         controller.updatePreviewCenterLuma(luma01)
     }
 
+    fun onPreviewHistogram(sample: com.takian.redmi17cam.camera.PreviewHistogramSample) {
+        controller.updatePreviewHistogram(sample)
+    }
+
     fun onShutterPressed(deviceRotationDeg: Int) {
         val state = _uiState.value
         if (state.isCapturing) return

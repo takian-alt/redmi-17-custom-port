@@ -90,6 +90,8 @@ data class FrameCaptureMeta(
     val zoomRatio: Float = 1.0f,
     val hasFace: Boolean = false,
     val faceRect: FloatArray = FloatArray(4), // normalized [x0, y0, x1, y1] in raw sensor coords
+    val naturalBlend: Float = 0f,             // [0..1] Auto Rich -> Natural portrait blend
+    val dehazeBlackShift: Float = 0f,         // [0..0.025] replaces built-in front anchor when > 0
     val telemetryComment: String = "",        // Plain ASCII EXIF TAG_USER_COMMENT
     val focalLengthMm: Float,
     val apertureFNumber: Float,

@@ -339,11 +339,16 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         // Stronger black-point anchoring (cuts front-lens glare & backlit haze cleanly).
         const float excess = std::max(0.f, pBlack - params.blackFloorTarget);
         if (meta.isFront) {
-            // Adaptive veiling-glare dehaze proportional to background highlight brightness.
-            const float backlightRatio = clamp01((pWhite - pBlack - 0.35f) / 0.50f);
-            const float anchorStrength = 0.92f + 0.06f * backlightRatio;
-            const float maxAnchor = 0.11f + 0.05f * backlightRatio;
-            ts.blackAnchor = std::min(excess * anchorStrength, maxAnchor);
+            if (meta.dehazeBlackShift > 1e-5f) {
+                // External AutoSceneController dehaze overrides built-in anchor (NO double-dehaze!).
+                ts.blackAnchor = std::clamp(meta.dehazeBlackShift, 0.f, 0.025f);
+            } else {
+                // Adaptive veiling-glare dehaze proportional to background highlight brightness.
+                const float backlightRatio = clamp01((pWhite - pBlack - 0.35f) / 0.50f);
+                const float anchorStrength = 0.92f + 0.06f * backlightRatio;
+                const float maxAnchor = 0.11f + 0.05f * backlightRatio;
+                ts.blackAnchor = std::min(excess * anchorStrength, maxAnchor);
+            }
         } else {
             // Rear camera: keep proven black-point behavior intact (DO NOT REGRESS).
             ts.blackAnchor = std::min(excess * 0.88f, 0.085f);
@@ -535,6 +540,13 @@ bool runFinishIsp(const uint16_t* mergedBayer,
     const float effMergedFrames = std::max(1.f, 1.f + stats.avgTileWeight * static_cast<float>(std::max(0, stats.framesAccepted - 1)));
     const float mergedNoiseFactor = 1.f / std::sqrt(effMergedFrames);
     ProfileParams params = getProfileParams(profile, mode, meta.iso, meta.isFront, effMergedFrames);
+    // Optional Auto Rich-vs-Natural portrait blend (0.0 = bit-for-bit identical baseline!).
+    const float natB = std::clamp(meta.naturalBlend, 0.f, 1.f);
+    if (natB > 0.001f) {
+        params.contrastStrength = std::max(1.26f, params.contrastStrength - 0.08f * natB);
+        params.saturation = std::max(1.02f, params.saturation - 0.04f * natB);
+        params.highlightKnee = std::min(0.88f, params.highlightKnee + 0.03f * natB);
+    }
     if (meta.detailPreset == 0) { // Soft / natural
         params.sharpenStrength *= 0.80f;
         params.clarityStrength *= 0.78f;

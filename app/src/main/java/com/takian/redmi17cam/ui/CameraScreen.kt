@@ -110,6 +110,7 @@ fun CameraScreen(
     onTapFocus: (Float, Float) -> Unit,
     onDismissError: () -> Unit,
     onCenterLumaSample: (Float) -> Unit = {},
+    onHistogramSample: (com.takian.redmi17cam.camera.PreviewHistogramSample) -> Unit = {},
 ) {
     val context = LocalContext.current
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
@@ -274,24 +275,58 @@ fun CameraScreen(
 
                                     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
                                         val now = android.os.SystemClock.uptimeMillis()
-                                        if (state.isFrontCamera && now - lastLumaSampleMs >= 450L) {
+                                        // Throttled to ~300ms off the hot draw path; outputs gamma-encoded sRGB [0..1].
+                                        if (now - lastLumaSampleMs >= 300L) {
                                             lastLumaSampleMs = now
                                             runCatching {
                                                 val bmp = getBitmap(24, 24) ?: return@runCatching
-                                                var sum = 0.0
-                                                var cnt = 0
-                                                for (y in 6 until 18) {
-                                                    for (x in 6 until 18) {
+                                                val lumas = FloatArray(24 * 24)
+                                                val upperLumas = FloatArray(12 * 24)
+                                                var sumAll = 0.0
+                                                var sumCenter = 0.0
+                                                var cntCenter = 0
+                                                var clippedCount = 0
+                                                var idx = 0
+                                                var uIdx = 0
+                                                for (y in 0 until 24) {
+                                                    for (x in 0 until 24) {
                                                         val p = bmp.getPixel(x, y)
-                                                        val r = ((p shr 16) and 0xFF) / 255.0
-                                                        val g = ((p shr 8) and 0xFF) / 255.0
-                                                        val b = (p and 0xFF) / 255.0
-                                                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
-                                                        ++cnt
+                                                        val rI = (p shr 16) and 0xFF
+                                                        val gI = (p shr 8) and 0xFF
+                                                        val bI = p and 0xFF
+                                                        if (rI >= 250 || gI >= 250 || bI >= 250) {
+                                                            ++clippedCount
+                                                        }
+                                                        val lum = (0.2126 * rI + 0.7152 * gI + 0.0722 * bI).toFloat() / 255f
+                                                        lumas[idx++] = lum
+                                                        sumAll += lum
+                                                        if (y < 12) {
+                                                            upperLumas[uIdx++] = lum
+                                                        }
+                                                        if (y in 6 until 18 && x in 6 until 18) {
+                                                            sumCenter += lum
+                                                            ++cntCenter
+                                                        }
                                                     }
                                                 }
                                                 bmp.recycle()
-                                                if (cnt > 0) onCenterLumaSample((sum / cnt).toFloat())
+                                                lumas.sort()
+                                                upperLumas.sort()
+                                                val meanLuma = (sumAll / lumas.size).toFloat()
+                                                val p5Luma = lumas[(lumas.size * 0.05f).toInt().coerceIn(0, lumas.lastIndex)]
+                                                val upperHi = upperLumas[(upperLumas.size * 0.98f).toInt().coerceIn(0, upperLumas.lastIndex)]
+                                                val clippedPct = (clippedCount.toFloat() / lumas.size.toFloat()) * 100f
+                                                if (cntCenter > 0) {
+                                                    onCenterLumaSample((sumCenter / cntCenter).toFloat())
+                                                }
+                                                onHistogramSample(
+                                                    com.takian.redmi17cam.camera.PreviewHistogramSample(
+                                                        meanLuma = meanLuma,
+                                                        p5Luma = p5Luma,
+                                                        clippedPct = clippedPct,
+                                                        upperHighlightLuma = upperHi,
+                                                    )
+                                                )
                                             }
                                         }
                                     }

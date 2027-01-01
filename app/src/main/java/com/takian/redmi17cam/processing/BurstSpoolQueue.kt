@@ -199,6 +199,8 @@ object BurstSpoolQueue {
             // Match exact CaptureResult metadata to the chosen lucky reference frame when available!
             fRef.captureResult?.let { refResult ->
                 val prevComment = meta.telemetryComment
+                val prevNat = meta.naturalBlend
+                val prevDehaze = meta.dehazeBlackShift
                 meta = CameraCharacteristicsHelper.buildFrameMeta(
                     profile = job.cameraProfile,
                     result = refResult,
@@ -210,6 +212,8 @@ object BurstSpoolQueue {
                     zoomRatio = meta.zoomRatio,
                 ).copy(
                     rotationDeg = meta.rotationDeg,
+                    naturalBlend = prevNat,
+                    dehazeBlackShift = prevDehaze,
                     telemetryComment = if (prevComment.isNotEmpty()) {
                         prevComment.replace(Regex("refIdx=\\d+"), "refIdx=$refIdx")
                     } else {

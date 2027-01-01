@@ -66,6 +66,8 @@ object NativeIspBridge {
         detailPreset = meta.detailPreset,
         hasFace = meta.hasFace,
         faceRectArr = meta.faceRect,
+        naturalBlend = meta.naturalBlend.coerceIn(0f, 1f),
+        dehazeBlackShift = meta.dehazeBlackShift.coerceIn(0f, 0.025f),
         captureMode = mode.id,
         colorProfile = profile.id,
     )
@@ -170,6 +172,8 @@ object NativeIspBridge {
         detailPreset: Int,
         hasFace: Boolean,
         faceRectArr: FloatArray,
+        naturalBlend: Float,
+        dehazeBlackShift: Float,
         captureMode: Int,
         colorProfile: Int,
     ): Long

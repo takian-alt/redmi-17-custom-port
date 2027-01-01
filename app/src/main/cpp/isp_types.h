@@ -72,6 +72,9 @@ struct FrameMetadata {
     // Optional normalized [0..1] primary detected face rect in raw sensor coordinates (for backlit face protection).
     bool hasFace = false;
     float faceRect[4] = {0.f, 0.f, 0.f, 0.f}; // x0, y0, x1, y1
+    // Optional isolated AutoSceneController overlays (default 0.0f = bit-for-bit identical baseline!).
+    float naturalBlend = 0.f;      // [0.0..1.0] smooth Rich -> Natural portrait blend
+    float dehazeBlackShift = 0.f;  // [0.0..0.025] replaces built-in front black anchor when > 0 (no double-dehaze!)
 };
 
 // Returns calibrated noise model (uses Camera2 SENSOR_NOISE_PROFILE when valid,

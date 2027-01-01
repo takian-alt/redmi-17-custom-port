@@ -131,6 +131,8 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeBeginBurst(
     jint detailPreset,
     jboolean hasFace,
     jfloatArray faceRectArr,
+    jfloat naturalBlend,
+    jfloat dehazeBlackShift,
     jint captureMode,
     jint colorProfile) {
     if (!refRawBuffer) return 0;
@@ -157,6 +159,8 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeBeginBurst(
     if (faceRectArr && env->GetArrayLength(faceRectArr) >= 4) {
         env->GetFloatArrayRegion(faceRectArr, 0, 4, session->meta.faceRect);
     }
+    session->meta.naturalBlend = std::clamp(static_cast<float>(naturalBlend), 0.f, 1.f);
+    session->meta.dehazeBlackShift = std::clamp(static_cast<float>(dehazeBlackShift), 0.f, 0.025f);
     session->mode = static_cast<r17isp::CaptureMode>(captureMode);
     session->profile = static_cast<r17isp::ColorProfile>(colorProfile);
 

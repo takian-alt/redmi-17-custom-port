@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
                     onTapFocus = viewModel::tapToFocus,
                     onDismissError = viewModel::clearError,
                     onCenterLumaSample = viewModel::onPreviewCenterLuma,
+                    onHistogramSample = viewModel::onPreviewHistogram,
                 )
             }
         }

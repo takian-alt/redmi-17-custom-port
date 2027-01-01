@@ -529,11 +529,16 @@ class Camera2BurstController(
         )
         activeAutoPlan = plan
 
+        val motionFrameAdjust = when {
+            plan.burstFrameDelta > 0 -> plan.burstFrameDelta
+            motionSensor != null && !plan.isSteady && mode == CaptureMode.HDR_PLUS -> -2
+            else -> 0
+        }
         val numFrames = when {
             frameCountOverride in 2..12 -> frameCountOverride
             mode == CaptureMode.HDR_PLUS && isBrightDaylight -> 4 // High SNR in daylight -> 33% faster!
-            profile.isFront -> (mode.defaultFrontFrames + plan.burstFrameDelta).coerceAtMost(8)
-            else -> (mode.defaultBackFrames + plan.burstFrameDelta).coerceAtMost(10)
+            profile.isFront -> (mode.defaultFrontFrames + motionFrameAdjust).coerceIn(3, 8)
+            else -> (mode.defaultBackFrames + motionFrameAdjust).coerceIn(4, 10)
         }
 
         val jobId = "b_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
@@ -698,7 +703,11 @@ class Camera2BurstController(
             highlightGuard = activeBurstHighlightGuard,
             detailPreset = activeBurstDetailPreset,
             zoomRatio = activeBurstZoomRatio,
-        ).copy(telemetryComment = activeAutoPlan.telemetryAscii)
+        ).copy(
+            naturalBlend = activeAutoPlan.naturalBlend,
+            dehazeBlackShift = activeAutoPlan.dehazeBlackShift,
+            telemetryComment = activeAutoPlan.telemetryAscii,
+        )
         val jobId = activeBurstJobId
         val finishedMode = activeBurstMode
         val finishedColor = activeBurstColorProfile
@@ -898,6 +907,33 @@ class Camera2BurstController(
                     .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
                 val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
                 val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                return
+            }
+        }
+
+        // Auto-Night steady-hand 50 Hz-safe shutter (60ms front / 80ms rear) routed through HAL clamp check.
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && currentEvIndex == 0 &&
+            activeAutoPlan.autoNightShutterMs > 0 && !(profile.isFront && frontManualHalClamped)
+        ) {
+            val prevResult = latestPreviewResult
+            val expRange = profile.exposureRangeNs
+            val isoRange = profile.isoRange
+            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            if (expRange != null && isoRange != null && prevExp > 0L && prevIso > 0) {
+                val targetExp = (activeAutoPlan.autoNightShutterMs.toLong() * 1_000_000L)
+                    .coerceIn(expRange.lower, expRange.upper)
+                val targetIso = ((prevExp.toDouble() * 1.8 * prevIso.toDouble()) / targetExp.toDouble())
+                    .roundToInt()
+                    .coerceIn(isoRange.lower, minOf(isoRange.upper, if (profile.isFront) 4800 else 4000))
+                if (profile.isFront) {
+                    lastRequestedManualExpNs = targetExp
+                    lastRequestedManualIso = targetIso
+                }
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
                 builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
