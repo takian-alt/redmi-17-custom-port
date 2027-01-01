@@ -336,8 +336,8 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
     }
 
     const bool isNight = (mode == CaptureMode::NIGHT);
-    const float maxAe = isNight ? 8.0f : 3.8f;
-    const float maxGain = isNight ? 9.0f : 5.2f;
+    const float maxAe = isNight ? 8.0f : (meta.isFront ? 5.0f : 3.8f);
+    const float maxGain = isNight ? 9.0f : (meta.isFront ? 6.4f : 5.2f);
     const double effLogMean = (roomLogCount >= static_cast<int64_t>(n / 4))
         ? (roomLogSum / static_cast<double>(roomLogCount))
         : (sumLogLuma / static_cast<double>(n));
@@ -418,10 +418,13 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                 const float faceMean = static_cast<float>(faceSum / faceCnt);
                 const float bgMean = static_cast<float>(bgSum / bgCnt);
                 const float ratio = bgMean / std::max(0.01f, faceMean);
-                if (ratio > 1.35f) {
-                    // Scale smoothly between +0.10 EV (1.072x) and +0.20 EV (1.149x).
-                    const float t = clamp01((ratio - 1.35f) / 1.40f);
-                    const float faceEv = 0.10f + 0.10f * t;
+                const bool isLowLightFace = (meta.iso >= 350);
+                if (ratio > 1.35f || isLowLightFace) {
+                    // Scale smoothly between +0.10..+0.20 EV for backlit scenes, and up to +0.35 EV
+                    // when scene ISO indicates dim late-afternoon / indoor light.
+                    const float tBacklit = clamp01((ratio - 1.35f) / 1.40f);
+                    const float tLowLight = clamp01((static_cast<float>(meta.iso) - 350.f) / 850.f);
+                    const float faceEv = 0.10f + 0.10f * tBacklit + 0.15f * tLowLight;
                     const float faceMul = std::pow(2.f, faceEv);
                     for (int32_t gy = 0; gy < ts.gh; ++gy) {
                         const float ny = static_cast<float>(gy) / static_cast<float>(std::max(1, ts.gh - 1));

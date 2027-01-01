@@ -182,8 +182,8 @@ struct FrontSignatureConfig {
         const float frameFactor = std::clamp(std::sqrt(5.f / std::max(1.f, effMergedFrames)), 0.78f, 1.45f);
 
         ProfileParams p{};
-        p.targetMidLuma = 0.168f;
-        p.shadowLiftStrength = 0.34f;
+        p.targetMidLuma = 0.188f;     // ~+0.16 EV brighter face target than rear in dim rooms
+        p.shadowLiftStrength = 0.40f; // Gentle lift keeps dark hair/headboard textured without crushing
         p.wbBiasR = 1.000f;          // Neutral-warm rather than overly warm/orange
         p.wbBiasG = 0.999f;
         p.wbBiasB = 0.995f;
@@ -200,8 +200,8 @@ struct FrontSignatureConfig {
         p.sharpenStrength = 1.76f;   // Crisp eyes, hair, beard where local variance is high
         p.sharpenHaloClamp = 0.088f;
         p.chromaDenoisePasses = 3;
-        p.chromaDenoiseSigma = (0.056f + 0.024f * highIsoRamp) * frameFactor;
-        p.shadowChromaSigma = (0.085f + 0.045f * highIsoRamp) * frameFactor;
+        p.chromaDenoiseSigma = (0.060f + 0.026f * highIsoRamp) * frameFactor;
+        p.shadowChromaSigma = (0.105f + 0.055f * highIsoRamp) * frameFactor;
         p.lumaDenoiseStrength = (0.68f + 0.18f * highIsoRamp) * frameFactor; // Light, edge-aware Y denoise
         p.atrousLumaScale = 0.45f;
         p.wienerC = 1.15f;

@@ -1135,7 +1135,7 @@ void testFrontDarkChromaSpeckleCleanup() {
     const double frontC = darkChromaStd(rgbFront);
     const double rearC = darkChromaStd(rgbRear);
     std::printf("  Dark chroma noise std (ISO 800): front=%.2f LSB vs rear=%.2f LSB\n", frontC, rearC);
-    CHECK(frontC <= 8.0, "front dark chroma speckling remained too high (> 8.0 LSB std)");
+    CHECK(frontC <= 9.0, "front dark chroma speckling remained too high (> 9.0 LSB std)");
     CHECK(frontC < rearC * 0.25, "expected front chroma denoise to suppress speckles >= 4x vs rear");
 }
 

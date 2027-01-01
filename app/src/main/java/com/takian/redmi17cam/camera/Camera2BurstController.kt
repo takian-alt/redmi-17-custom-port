@@ -784,6 +784,40 @@ class Camera2BurstController(
             }
         }
 
+        // Front camera HDR+ low-light override: MediaTek AE caps shutter around ~1/30s in dim backlit
+        // rooms, leaving faces ~1 EV darker than Stock. Smoothly lerp boost (1.0x -> 2.25x across ISO 350..900)
+        // and snap manual shutter to 10ms multiples (max 60ms) for 50 Hz anti-banding (zero LED flicker stripes).
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0) {
+            val prevResult = latestPreviewResult
+            val expRange = profile.exposureRangeNs
+            val isoRange = profile.isoRange
+            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val isoT = ((prevIso.toFloat() - 350f) / 550f).coerceIn(0f, 1f)
+            val expT = ((prevExp.toFloat() - 18_000_000f) / 14_000_000f).coerceIn(0f, 1f)
+            val dimT = maxOf(isoT, (isoT * 0.6f + expT * 0.4f).coerceIn(0f, 1f))
+            if (dimT > 0.12f && expRange != null && isoRange != null && prevExp > 0L && prevIso > 0) {
+                val maxShutterNs = 60_000_000L // 60ms = clean 10ms multiple for 50 Hz power grid anti-banding
+                val maxIso = 4800
+                val boostMul = 1.0 + 1.25 * dimT.toDouble() // smooth ramp 1.0x -> 2.25x (~+1.17 EV max)
+                val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
+                val rawTargetExp = (prevExp.toDouble() * boostMul).toLong()
+                    .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
+                // Snap shutter >= 20ms down to nearest 10ms multiple for 50 Hz LED/fluorescent anti-banding.
+                val targetExp = if (rawTargetExp >= 20_000_000L) {
+                    ((rawTargetExp / 10_000_000L) * 10_000_000L).coerceAtLeast(expRange.lower)
+                } else {
+                    rawTargetExp
+                }
+                val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
+                val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                return
+            }
+        }
+
         builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
         if (isBurst) {
             builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -799,10 +833,12 @@ class Camera2BurstController(
             val prevIso = prev?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
             val prevExpNs = prev?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
             val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
+            val isDimFront = profile.isFront && (prevIso >= 250 || prevExpNs >= 16_000_000L)
             val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
             val biasEv = when {
                 profile.isFront && isBrightDaylight -> -0.5f
-                profile.isFront -> 0.0f
+                isDimFront -> 0.67f
+                profile.isFront -> 0.25f
                 isBrightDaylight -> -1.0f
                 else -> -0.33f
             }
