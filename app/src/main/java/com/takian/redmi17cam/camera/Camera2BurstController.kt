@@ -166,19 +166,22 @@ class Camera2BurstController(
 
     @SuppressLint("MissingPermission")
     private fun registerMotionSensor() {
-        if (motionListenerRegistered || sensorManager == null || motionSensor == null) return
+        val sm = sensorManager ?: return
+        val sensor = motionSensor ?: return
+        if (motionListenerRegistered) return
         runCatching {
-            motionListenerRegistered = sensorManager.registerListener(
+            motionListenerRegistered = sm.registerListener(
                 motionListener,
-                motionSensor,
+                sensor,
                 SensorManager.SENSOR_DELAY_UI,
             )
         }
     }
 
     private fun unregisterMotionSensor() {
-        if (!motionListenerRegistered || sensorManager == null) return
-        runCatching { sensorManager.unregisterListener(motionListener) }
+        val sm = sensorManager ?: return
+        if (!motionListenerRegistered) return
+        runCatching { sm.unregisterListener(motionListener) }
         motionListenerRegistered = false
     }
 
