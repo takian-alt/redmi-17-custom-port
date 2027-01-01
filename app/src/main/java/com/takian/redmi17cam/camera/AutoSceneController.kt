@@ -167,7 +167,21 @@ class AutoSceneController {
         } else {
             0
         }
-        val dehazeBlackShift = 0f
+        // Automation #4: Adaptive front-lens dehaze, hard-capped at <= 0.025.
+        // Only ramps up when BOTH p5 luma is elevated AND bright backlight highlights (> 0.85) exist in upper half.
+        val dehazeBlackShift = if (AutoSceneFlags.ENABLE_AUTO_DEHAZE_CAP && isFront && histogram != null) {
+            val p5 = sanitize(histogram.p5Luma, 0f, 1f, 0f)
+            val upperHi = sanitize(histogram.upperHighlightLuma, 0f, 1f, 0f)
+            if (p5 > 0.08f && upperHi > 0.85f) {
+                val p5T = ((p5 - 0.08f) / 0.22f).coerceIn(0f, 1f)
+                val hiT = ((upperHi - 0.85f) / 0.14f).coerceIn(0f, 1f)
+                sanitize(MAX_DEHAZE_BLACK_SHIFT * p5T * hiT, 0f, MAX_DEHAZE_BLACK_SHIFT, 0f)
+            } else {
+                0f
+            }
+        } else {
+            0f
+        }
 
         val telemetry = if (AutoSceneFlags.ENABLE_DEBUG_EXIF_TELEMETRY) {
             buildTelemetryAscii(
