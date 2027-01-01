@@ -1,0 +1,914 @@
+package com.takian.redmi17cam.camera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import com.takian.redmi17cam.processing.BurstSpoolQueue
+import com.takian.redmi17cam.processing.SpooledFrame
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+/**
+ * Dedicated Camera2 LEVEL_3 controller for Redmi 17 (RGGB back / BGGR front).
+ *
+ * v0.6.0 Background HDR+ upgrade:
+ *  - Decouples RAW burst capture from native ISP alignment/merge/finish.
+ *  - Streams each incoming RAW frame directly to app cache via FileChannel and immediately
+ *    releases the shutter button (~0.4-1.0s) while BurstSpoolQueue + ProcessingForegroundService
+ *    process queued bursts in the background with identical v0.5.0 image quality.
+ */
+class Camera2BurstController(
+    context: Context,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onCameraOpened(profile: CameraDeviceProfile)
+        fun onBurstProgress(currentFrame: Int, totalFrames: Int)
+        fun onBurstSpooled(
+            jobId: String,
+            dir: File,
+            frames: List<SpooledFrame>,
+            meta: FrameCaptureMeta,
+            cameraProfile: CameraDeviceProfile,
+            colorProfile: ColorProfile,
+            captureMode: CaptureMode,
+        )
+        fun onBurstError(message: String)
+        fun onError(message: String)
+    }
+
+    private val appContext = context.applicationContext
+    private val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    val cameras: List<CameraDeviceProfile> = CameraCharacteristicsHelper.discoverCameras(cameraManager)
+
+    private var backgroundThread: HandlerThread? = null
+    private var backgroundHandler: Handler? = null
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var rawImageReader: ImageReader? = null
+    private var activeProfile: CameraDeviceProfile? = null
+    private var previewSurfaceTexture: SurfaceTexture? = null
+
+    @Volatile private var latestPreviewResult: TotalCaptureResult? = null
+    private var currentEvIndex: Int = 0
+    private var currentFlashMode: FlashMode = FlashMode.OFF
+    private var currentFocusMode: FocusModeOption = FocusModeOption.AUTO
+    private var currentZoomRatio: Float = 1.0f
+
+    // Active spooled burst state (accessed on backgroundHandler thread).
+    private var activeBurstJobId: String = ""
+    private var activeBurstDir: File? = null
+    private val activeBurstFrames = ArrayList<SpooledFrame>()
+    private var activeBurstMeta: FrameCaptureMeta? = null
+    private var activeBurstMode: CaptureMode = CaptureMode.HDR_PLUS
+    private var activeBurstColorProfile: ColorProfile = ColorProfile.SIGNATURE
+    private var activeBurstUseGpu: Boolean = true
+    private var activeBurstAutoLighting: Boolean = true
+    private var activeBurstHighlightGuard: Boolean = true
+    private var activeBurstDetailPreset: Int = DetailPreset.BALANCED.id
+    private var activeBurstZoomRatio: Float = 1.0f
+    private var activeBurstRotationDeg: Int = 0
+    private var activeBurstExpected: Int = 0
+    private var activeBurstReceived: Int = 0
+    private var activeBurstFailedCount: Int = 0
+    private var burstInProgress: Boolean = false
+    private val burstOrAfPending = AtomicBoolean(false)
+    private var tapFocusActive: Boolean = false
+    private var pendingAfRunnable: Runnable? = null
+
+    // Watchdog prevents hanging forever if MediaTek HAL drops burst frames under backpressure.
+    private var burstWatchdog: Runnable? = null
+
+    // Capture results keyed by sensor timestamp so we attach accurate WB/CCM/LSC metadata.
+    private val burstResultsByTimestamp = HashMap<Long, TotalCaptureResult>()
+    private var bestBurstResult: TotalCaptureResult? = null
+
+    fun currentProfile(): CameraDeviceProfile? = activeProfile
+
+    fun buildDiagnosticsReport(): String {
+        return CameraCharacteristicsHelper.buildDiagnosticsReport(
+            cameraManager = cameraManager,
+            activeCameraId = activeProfile?.cameraId,
+            lastResult = latestPreviewResult,
+        )
+    }
+
+    fun startThread() {
+        if (backgroundThread != null) return
+        backgroundThread = HandlerThread("Redmi17Cam2").also { it.start() }
+        backgroundHandler = Handler(backgroundThread!!.looper)
+    }
+
+    fun stopThread() {
+        closeCamera()
+        backgroundThread?.quitSafely()
+        try {
+            backgroundThread?.join(1500)
+        } catch (_: InterruptedException) {
+        }
+        backgroundThread = null
+        backgroundHandler = null
+    }
+
+    @SuppressLint("MissingPermission")
+    fun openCamera(surfaceTexture: SurfaceTexture, isFront: Boolean) {
+        startThread()
+        val handler = backgroundHandler ?: return
+        val profile = cameras.firstOrNull { it.isFront == isFront } ?: cameras.firstOrNull()
+        if (profile == null) {
+            listener.onError("No Camera2 RAW_SENSOR camera found on this device.")
+            return
+        }
+
+        closeCamera()
+        activeProfile = profile
+        previewSurfaceTexture = surfaceTexture
+        surfaceTexture.setDefaultBufferSize(profile.previewSize.width, profile.previewSize.height)
+        previewSurface = Surface(surfaceTexture)
+
+        // maxImages = 4 gives slightly more headroom against MediaTek HAL frame drops while staying bounded.
+        rawImageReader = ImageReader.newInstance(
+            profile.rawSize.width,
+            profile.rawSize.height,
+            ImageFormat.RAW_SENSOR,
+            4
+        ).apply {
+            setOnImageAvailableListener(::onRawImageAvailable, handler)
+        }
+
+        try {
+            cameraManager.openCamera(
+                profile.cameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        cameraDevice = camera
+                        createDualStreamSession(camera, profile, handler)
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        cameraDevice = null
+                    }
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close()
+                        cameraDevice = null
+                        listener.onError("Camera open error ($error).")
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open camera ${profile.cameraId}", e)
+            listener.onError("Failed to open camera: ${e.message}")
+        }
+    }
+
+    private fun createDualStreamSession(
+        camera: CameraDevice,
+        profile: CameraDeviceProfile,
+        handler: Handler,
+    ) {
+        val pSurface = previewSurface ?: return
+        val rSurface = rawImageReader?.surface ?: return
+        val stateCb = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                captureSession = session
+                updateRepeatingPreview()
+                listener.onCameraOpened(profile)
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                listener.onError("Failed to configure Preview + RAW_SENSOR session.")
+            }
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val config = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    listOf(OutputConfiguration(pSurface), OutputConfiguration(rSurface)),
+                    { cmd -> handler.post(cmd) },
+                    stateCb
+                )
+                camera.createCaptureSession(config)
+            } else {
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(listOf(pSurface, rSurface), stateCb, handler)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Session creation failed", e)
+            listener.onError("Session error: ${e.message}")
+        }
+    }
+
+    fun setEvIndex(evIndex: Int) {
+        val profile = activeProfile ?: return
+        currentEvIndex = evIndex.coerceIn(profile.aeCompRange.lower, profile.aeCompRange.upper)
+        updateRepeatingPreview()
+    }
+
+    fun setFlashMode(mode: FlashMode) {
+        currentFlashMode = mode
+        updateRepeatingPreview()
+    }
+
+    fun setFocusMode(mode: FocusModeOption) {
+        currentFocusMode = mode
+        updateRepeatingPreview()
+    }
+
+    fun setZoomRatio(zoom: Float) {
+        val profile = activeProfile ?: return
+        currentZoomRatio = zoom.coerceIn(1.0f, profile.maxDigitalZoom)
+        updateRepeatingPreview()
+    }
+
+    fun tapToFocus(normX: Float, normY: Float) {
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurface = previewSurface ?: return
+        val profile = activeProfile ?: return
+        val handler = backgroundHandler ?: return
+        if (!profile.hasAutoFocus || profile.maxAfRegions <= 0) return
+
+        val rect = computeMeteringRect(profile.activeArray, profile.sensorOrientation, normX, normY)
+        val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
+        tapFocusActive = true
+
+        try {
+            val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(pSurface)
+                applyBaseControls(this, profile, isBurst = false, targetMode = CaptureMode.HDR_PLUS)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                if (profile.maxAeRegions > 0) {
+                    set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                }
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            }
+            session.capture(triggerBuilder.build(), null, handler)
+        } catch (e: Exception) {
+            Log.w(TAG, "tapToFocus failed", e)
+        }
+    }
+
+    private fun updateRepeatingPreview() {
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurface = previewSurface ?: return
+        val profile = activeProfile ?: return
+        val handler = backgroundHandler ?: return
+
+        try {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(pSurface)
+                applyBaseControls(this, profile, isBurst = false, targetMode = CaptureMode.HDR_PLUS)
+            }
+            session.setRepeatingRequest(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        latestPreviewResult = result
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "updateRepeatingPreview failed", e)
+        }
+    }
+
+    private fun resetWatchdog() {
+        val handler = backgroundHandler ?: return
+        burstWatchdog?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!burstInProgress) return@Runnable
+            if (activeBurstFrames.isNotEmpty()) {
+                Log.w(TAG, "Burst watchdog finalizing early with ${activeBurstFrames.size}/$activeBurstExpected spooled frames (failed=$activeBurstFailedCount)")
+                finalizeBurstDispatch()
+            } else {
+                Log.w(TAG, "Burst watchdog aborting (no frames received)")
+                abortActiveBurst()
+                listener.onBurstError("Burst capture timed out. Please try again.")
+            }
+        }
+        burstWatchdog = r
+        handler.postDelayed(r, BURST_WATCHDOG_MS)
+    }
+
+    private fun cancelWatchdog() {
+        burstWatchdog?.let { backgroundHandler?.removeCallbacks(it) }
+        burstWatchdog = null
+    }
+
+    fun captureBurst(
+        mode: CaptureMode,
+        colorProfile: ColorProfile,
+        useGpuFinish: Boolean,
+        autoLighting: Boolean,
+        highlightGuard: Boolean,
+        detailPreset: Int,
+        zoomRatio: Float,
+        frameCountOverride: Int,
+        deviceRotationDeg: Int,
+    ) {
+        val handler = backgroundHandler ?: return
+        // Reject overlapping shutter taps immediately at the session layer.
+        if (!burstOrAfPending.compareAndSet(false, true)) return
+
+        handler.post {
+            if (burstInProgress) {
+                burstOrAfPending.set(false)
+                return@post
+            }
+            val profile = activeProfile
+            if (profile == null || cameraDevice == null || captureSession == null || rawImageReader?.surface == null) {
+                burstOrAfPending.set(false)
+                return@post
+            }
+
+            if (!BurstSpoolQueue.hasEnoughSpace(appContext)) {
+                burstOrAfPending.set(false)
+                listener.onBurstError("Not enough storage space to queue burst.")
+                return@post
+            }
+
+            val startBurstNow = {
+                startBurstLocked(
+                    mode = mode,
+                    colorProfile = colorProfile,
+                    useGpuFinish = useGpuFinish,
+                    autoLighting = autoLighting,
+                    highlightGuard = highlightGuard,
+                    detailPreset = detailPreset,
+                    zoomRatio = zoomRatio,
+                    frameCountOverride = frameCountOverride,
+                    deviceRotationDeg = deviceRotationDeg,
+                )
+            }
+
+            // Wait briefly (max 400ms) for AF lock/settle before triggering the RAW burst.
+            if (profile.hasAutoFocus && currentFocusMode != FocusModeOption.LOCK && !isAfSettled(latestPreviewResult)) {
+                val deadlineMs = System.currentTimeMillis() + AF_SETTLE_TIMEOUT_MS
+                val poll = object : Runnable {
+                    override fun run() {
+                        if (!burstOrAfPending.get()) {
+                            pendingAfRunnable = null
+                            return
+                        }
+                        if (isAfSettled(latestPreviewResult) || System.currentTimeMillis() >= deadlineMs) {
+                            pendingAfRunnable = null
+                            startBurstNow()
+                        } else {
+                            handler.postDelayed(this, 35L)
+                        }
+                    }
+                }
+                pendingAfRunnable = poll
+                handler.postDelayed(poll, 35L)
+            } else {
+                startBurstNow()
+            }
+        }
+    }
+
+    private fun isAfSettled(result: TotalCaptureResult?): Boolean {
+        val state = result?.get(CaptureResult.CONTROL_AF_STATE) ?: return true
+        return state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+            state == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+            state == CameraMetadata.CONTROL_AF_STATE_INACTIVE ||
+            state == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+    }
+
+    private fun startBurstLocked(
+        mode: CaptureMode,
+        colorProfile: ColorProfile,
+        useGpuFinish: Boolean,
+        autoLighting: Boolean,
+        highlightGuard: Boolean,
+        detailPreset: Int,
+        zoomRatio: Float,
+        frameCountOverride: Int,
+        deviceRotationDeg: Int,
+    ) {
+        val handler = backgroundHandler ?: run {
+            burstOrAfPending.set(false)
+            return
+        }
+        val camera = cameraDevice ?: run {
+            burstOrAfPending.set(false)
+            return
+        }
+        val session = captureSession ?: run {
+            burstOrAfPending.set(false)
+            return
+        }
+        val rSurface = rawImageReader?.surface ?: run {
+            burstOrAfPending.set(false)
+            return
+        }
+        val profile = activeProfile ?: run {
+            burstOrAfPending.set(false)
+            return
+        }
+
+        val prev = latestPreviewResult
+        val prevIso = prev?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
+        val prevExpNs = prev?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
+        val isBrightDaylight = (prevIso < 200 && prevExpNs < 8_333_333L)
+
+        val numFrames = when {
+            frameCountOverride in 2..12 -> frameCountOverride
+            mode == CaptureMode.HDR_PLUS && isBrightDaylight -> 4 // High SNR in daylight -> 33% faster!
+            profile.isFront -> mode.defaultFrontFrames
+            else -> mode.defaultBackFrames
+        }
+
+        val jobId = "b_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val jobDir = File(BurstSpoolQueue.spoolRoot(appContext), jobId)
+        if (!jobDir.mkdirs()) {
+            burstOrAfPending.set(false)
+            listener.onBurstError("Failed to create burst spool directory.")
+            return
+        }
+
+        burstResultsByTimestamp.clear()
+        bestBurstResult = null
+        activeBurstJobId = jobId
+        activeBurstDir = jobDir
+        activeBurstFrames.clear()
+        activeBurstMode = mode
+        activeBurstColorProfile = colorProfile
+        activeBurstUseGpu = useGpuFinish
+        activeBurstAutoLighting = autoLighting
+        activeBurstHighlightGuard = highlightGuard
+        activeBurstDetailPreset = detailPreset
+        activeBurstZoomRatio = zoomRatio.coerceIn(1.0f, profile.maxDigitalZoom)
+        activeBurstRotationDeg = deviceRotationDeg
+        activeBurstExpected = numFrames
+        activeBurstReceived = 0
+        activeBurstFailedCount = 0
+        activeBurstMeta = CameraCharacteristicsHelper.buildFrameMeta(
+            profile = profile,
+            result = latestPreviewResult,
+            deviceRotationDeg = deviceRotationDeg,
+            useGpuFinish = useGpuFinish,
+            autoLighting = autoLighting,
+            highlightGuard = highlightGuard,
+            detailPreset = detailPreset,
+            zoomRatio = activeBurstZoomRatio,
+        )
+        burstInProgress = true
+        listener.onBurstProgress(0, numFrames)
+        resetWatchdog()
+
+        try {
+            val requests = ArrayList<CaptureRequest>(numFrames)
+            for (i in 0 until numFrames) {
+                val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rSurface)
+                    applyBaseControls(this, profile, isBurst = true, targetMode = mode)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    if (mode == CaptureMode.HDR_PLUS && profile.supportsZsl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
+                    }
+                }.build()
+                requests += req
+            }
+
+            session.captureBurst(
+                requests,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                        if (ts != null) {
+                            burstResultsByTimestamp[ts] = result
+                        }
+                        if (bestBurstResult == null) {
+                            bestBurstResult = result
+                        }
+                        if (activeBurstMeta?.captureResult == null) {
+                            activeBurstMeta = CameraCharacteristicsHelper.buildFrameMeta(
+                                profile = profile,
+                                result = result,
+                                deviceRotationDeg = deviceRotationDeg,
+                                useGpuFinish = useGpuFinish,
+                                autoLighting = autoLighting,
+                                highlightGuard = highlightGuard,
+                                detailPreset = detailPreset,
+                                zoomRatio = activeBurstZoomRatio,
+                            )
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure,
+                    ) {
+                        Log.w(TAG, "Burst frame capture failed: reason=${failure.reason}")
+                        if (!burstInProgress) return
+                        activeBurstFailedCount += 1
+                        checkBurstCompletion()
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "captureBurst threw", e)
+            abortActiveBurst()
+            listener.onBurstError("Burst capture failed: ${e.message}")
+        }
+    }
+
+    private fun checkBurstCompletion() {
+        if (!burstInProgress) return
+        if (activeBurstReceived + activeBurstFailedCount >= activeBurstExpected) {
+            if (activeBurstFrames.isNotEmpty()) {
+                finalizeBurstDispatch()
+            } else {
+                abortActiveBurst()
+                listener.onBurstError("All burst frames failed to capture.")
+            }
+        }
+    }
+
+    private fun finalizeBurstDispatch() {
+        val profile = activeProfile ?: return
+        val dir = activeBurstDir ?: return
+        val frames = ArrayList(activeBurstFrames)
+        val chosenResult = bestBurstResult ?: burstResultsByTimestamp.values.firstOrNull() ?: latestPreviewResult
+        val finishedMeta = CameraCharacteristicsHelper.buildFrameMeta(
+            profile = profile,
+            result = chosenResult,
+            deviceRotationDeg = activeBurstRotationDeg,
+            useGpuFinish = activeBurstUseGpu,
+            autoLighting = activeBurstAutoLighting,
+            highlightGuard = activeBurstHighlightGuard,
+            detailPreset = activeBurstDetailPreset,
+            zoomRatio = activeBurstZoomRatio,
+        )
+        val jobId = activeBurstJobId
+        val finishedMode = activeBurstMode
+        val finishedColor = activeBurstColorProfile
+
+        cancelWatchdog()
+        burstResultsByTimestamp.clear()
+        bestBurstResult = null
+        activeBurstFrames.clear()
+        activeBurstDir = null
+        activeBurstJobId = ""
+        burstInProgress = false
+        burstOrAfPending.set(false)
+
+        listener.onBurstSpooled(
+            jobId = jobId,
+            dir = dir,
+            frames = frames,
+            meta = finishedMeta,
+            cameraProfile = profile,
+            colorProfile = finishedColor,
+            captureMode = finishedMode,
+        )
+    }
+
+    private fun onRawImageAvailable(reader: ImageReader) {
+        val image: Image = try {
+            reader.acquireNextImage() ?: return
+        } catch (e: Exception) {
+            Log.w(TAG, "acquireNextImage failed", e)
+            return
+        }
+
+        try {
+            if (!burstInProgress) return
+            val dir = activeBurstDir ?: return
+            resetWatchdog()
+
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            buffer.rewind()
+            val byteSize = buffer.remaining()
+            val frameIdx = activeBurstFrames.size
+            val outFile = File(dir, "frame_%02d.raw".format(frameIdx))
+
+            val writtenOk = try {
+                FileOutputStream(outFile).use { fos ->
+                    val ch = fos.channel
+                    while (buffer.hasRemaining()) {
+                        ch.write(buffer)
+                    }
+                }
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed spooling RAW frame $frameIdx", e)
+                false
+            }
+
+            if (writtenOk) {
+                activeBurstFrames += SpooledFrame(
+                    file = outFile,
+                    rowStride = plane.rowStride,
+                    pixelStride = plane.pixelStride,
+                    byteSize = byteSize,
+                )
+            } else {
+                activeBurstFailedCount += 1
+            }
+
+            val ts = image.timestamp
+            burstResultsByTimestamp[ts]?.let { bestBurstResult = bestBurstResult ?: it }
+
+            activeBurstReceived += if (writtenOk) 1 else 0
+            listener.onBurstProgress(activeBurstReceived, activeBurstExpected)
+            checkBurstCompletion()
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun applyBaseControls(
+        builder: CaptureRequest.Builder,
+        profile: CameraDeviceProfile,
+        isBurst: Boolean,
+        targetMode: CaptureMode,
+    ) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        if (profile.faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+            builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, profile.faceDetectMode)
+        }
+        if (profile.supportsLscMap) {
+            builder.set(
+                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON
+            )
+        }
+
+        // Default center-weighted AF region when no tap-to-focus is active (avoids close bottom-edge lock).
+        if (!tapFocusActive && profile.hasAutoFocus && profile.maxAfRegions > 0) {
+            val arr = profile.activeArray
+            val halfW = (arr.width() * 0.22f).roundToInt()
+            val halfH = (arr.height() * 0.22f).roundToInt()
+            val cx = arr.centerX()
+            val cy = arr.centerY()
+            val centerAf = Rect(
+                (cx - halfW).coerceIn(arr.left, arr.right - 1),
+                (cy - halfH).coerceIn(arr.top, arr.bottom - 1),
+                (cx + halfW).coerceIn(arr.left + 1, arr.right),
+                (cy + halfH).coerceIn(arr.top + 1, arr.bottom),
+            )
+            builder.set(
+                CaptureRequest.CONTROL_AF_REGIONS,
+                arrayOf(MeteringRectangle(centerAf, MeteringRectangle.METERING_WEIGHT_MAX))
+            )
+        }
+
+        // Face-protected AE metering: feed primary detected face rect into CONTROL_AE_REGIONS.
+        if (!tapFocusActive && profile.maxAeRegions > 0) {
+            val faces = latestPreviewResult?.get(CaptureResult.STATISTICS_FACES)
+            val bestFace = faces?.maxByOrNull { it.score }
+            val bounds = bestFace?.bounds
+            if (bounds != null && bounds.width() > 20 && bounds.height() > 20) {
+                val arr = profile.activeArray
+                val clamped = Rect(
+                    bounds.left.coerceIn(arr.left, arr.right - 1),
+                    bounds.top.coerceIn(arr.top, arr.bottom - 1),
+                    bounds.right.coerceIn(arr.left + 1, arr.right),
+                    bounds.bottom.coerceIn(arr.top + 1, arr.bottom),
+                )
+                if (clamped.width() > 16 && clamped.height() > 16) {
+                    builder.set(
+                        CaptureRequest.CONTROL_AE_REGIONS,
+                        arrayOf(MeteringRectangle(clamped, MeteringRectangle.METERING_WEIGHT_MAX))
+                    )
+                }
+            }
+        }
+
+        // Digital zoom on preview (API 30+ CONTROL_ZOOM_RATIO, fallback SCALER_CROP_REGION).
+        if (!isBurst && currentZoomRatio > 1.01f) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoomRatio.coerceIn(1.0f, profile.maxDigitalZoom))
+            } else {
+                val arr = profile.activeArray
+                val cw = (arr.width() / currentZoomRatio).roundToInt().coerceIn(16, arr.width())
+                val ch = (arr.height() / currentZoomRatio).roundToInt().coerceIn(16, arr.height())
+                val x0 = arr.left + (arr.width() - cw) / 2
+                val y0 = arr.top + (arr.height() - ch) / 2
+                builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(x0, y0, x0 + cw, y0 + ch))
+            }
+        } else if (!isBurst && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
+        }
+
+        // Focus mode (Front camera on Redmi 17 is fixed-focus!).
+        if (profile.hasAutoFocus) {
+            val afMode = when (currentFocusMode) {
+                FocusModeOption.MACRO -> if (profile.hasMacroFocus) CameraMetadata.CONTROL_AF_MODE_MACRO else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                FocusModeOption.LOCK -> CameraMetadata.CONTROL_AF_MODE_AUTO
+                FocusModeOption.AUTO -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        }
+
+        // Flash mode (back camera only).
+        val aeMode = if (profile.hasFlash) {
+            when (currentFlashMode) {
+                FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
+                FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            }
+        } else {
+            CameraMetadata.CONTROL_AE_MODE_ON
+        }
+
+        // Night mode: push up to 1/8s (back) / 1/10s (front) & full hardware ISO 4000/4800
+        // (fixes pitch-dark Night shot 112630 where prevExp*2 only gave +1 EV!).
+        if (isBurst && targetMode == CaptureMode.NIGHT) {
+            val prevResult = latestPreviewResult
+            val expRange = profile.exposureRangeNs
+            val isoRange = profile.isoRange
+            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_333_333L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 800
+            val maxShutterNs = if (profile.isFront) 100_000_000L else 125_000_000L
+            val maxIso = if (profile.isFront) 4800 else 4000
+            val boostMul = if (prevIso >= 800) 3.5 else 2.5
+
+            if (expRange != null && isoRange != null) {
+                val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
+                val targetExp = (prevExp.toDouble() * boostMul).toLong()
+                    .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
+                val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
+                val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                return
+            }
+        }
+
+        builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+        if (isBurst) {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+        }
+
+        var evIdx = currentEvIndex
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS) {
+            val prev = latestPreviewResult
+            val prevIso = prev?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
+            val prevExpNs = prev?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
+            val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
+            val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
+            val biasEv = when {
+                profile.isFront && isBrightDaylight -> -0.5f
+                profile.isFront -> 0.0f
+                isBrightDaylight -> -1.0f
+                else -> -0.33f
+            }
+            evIdx += (biasEv / step).roundToInt()
+        }
+        builder.set(
+            CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+            evIdx.coerceIn(profile.aeCompRange.lower, profile.aeCompRange.upper)
+        )
+    }
+
+    fun abortActiveBurst() {
+        cancelWatchdog()
+        pendingAfRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        pendingAfRunnable = null
+        burstResultsByTimestamp.clear()
+        bestBurstResult = null
+        val dir = activeBurstDir
+        activeBurstDir = null
+        activeBurstJobId = ""
+        activeBurstFrames.clear()
+        burstInProgress = false
+        burstOrAfPending.set(false)
+        if (dir != null) {
+            runCatching { dir.deleteRecursively() }
+        }
+    }
+
+    fun onTrimMemory() {
+        backgroundHandler?.post {
+            if (burstInProgress) {
+                abortActiveBurst()
+                listener.onBurstError("Capture cancelled to free memory.")
+            }
+        }
+    }
+
+    fun closeCamera() {
+        abortActiveBurst()
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+        try {
+            cameraDevice?.close()
+        } catch (_: Exception) {
+        }
+        cameraDevice = null
+        try {
+            rawImageReader?.close()
+        } catch (_: Exception) {
+        }
+        rawImageReader = null
+        tapFocusActive = false
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+        previewSurface = null
+        previewSurfaceTexture = null
+    }
+
+    private fun computeMeteringRect(
+        activeArray: Rect,
+        sensorOrientation: Int,
+        normX: Float,
+        normY: Float,
+    ): Rect {
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+        val sx: Float
+        val sy: Float
+        when (sensorOrientation) {
+            90 -> {
+                sx = ny
+                sy = 1f - nx
+            }
+            270 -> {
+                sx = 1f - ny
+                sy = nx
+            }
+            180 -> {
+                sx = 1f - nx
+                sy = 1f - ny
+            }
+            else -> {
+                sx = nx
+                sy = ny
+            }
+        }
+        val cx = activeArray.left + (sx * activeArray.width()).roundToInt()
+        val cy = activeArray.top + (sy * activeArray.height()).roundToInt()
+        val halfW = (activeArray.width() * 0.08f).roundToInt()
+        val halfH = (activeArray.height() * 0.08f).roundToInt()
+        return Rect(
+            (cx - halfW).coerceIn(activeArray.left, activeArray.right - 1),
+            (cy - halfH).coerceIn(activeArray.top, activeArray.bottom - 1),
+            (cx + halfW).coerceIn(activeArray.left + 1, activeArray.right),
+            (cy + halfH).coerceIn(activeArray.top + 1, activeArray.bottom),
+        )
+    }
+
+    companion object {
+        private const val TAG = "Redmi17Cam"
+        private const val BURST_WATCHDOG_MS = 2500L
+        private const val AF_SETTLE_TIMEOUT_MS = 400L
+    }
+}

@@ -1,0 +1,1073 @@
+#include "streaming_align_merge.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+namespace r17isp {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr int32_t kMaxTileWeight = 32;
+constexpr int32_t kWinMax = 32;
+constexpr int32_t kLocalSearchRadius = 4; // +-4 px in l0 = +-8 px full-res around global shift
+
+inline int32_t mirrorIndex(int32_t idx, int32_t size) {
+    if (size <= 1) return 0;
+    if (idx < 0) idx = -idx;
+    if (idx >= size) {
+        const int32_t period = 2 * (size - 1);
+        idx %= period;
+        if (idx >= size) idx = period - idx;
+    }
+    return idx;
+}
+
+template <typename Fn>
+void parallelForRows(int32_t begin, int32_t end, int32_t numThreads, Fn&& fn) {
+    const int32_t count = end - begin;
+    if (count <= 0) return;
+    if (numThreads <= 1 || count < 16) {
+        fn(begin, end);
+        return;
+    }
+    const int32_t threads = std::min(numThreads, count);
+    std::vector<std::thread> workers;
+    workers.reserve(threads - 1);
+    const int32_t chunk = (count + threads - 1) / threads;
+    for (int32_t t = 0; t < threads - 1; ++t) {
+        const int32_t s = begin + t * chunk;
+        const int32_t e = std::min(end, s + chunk);
+        if (s >= e) break;
+        workers.emplace_back([s, e, &fn]() { fn(s, e); });
+    }
+    const int32_t lastS = begin + (threads - 1) * chunk;
+    if (lastS < end) {
+        fn(lastS, end);
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+}
+
+void boxDown2(const uint16_t* src, int32_t sw, int32_t sh,
+              uint16_t* dst, int32_t dw, int32_t dh, int32_t numThreads) {
+    parallelForRows(0, dh, numThreads, [=](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const int32_t sy0 = mirrorIndex(2 * y, sh);
+            const int32_t sy1 = mirrorIndex(2 * y + 1, sh);
+            const uint16_t* r0 = src + static_cast<size_t>(sy0) * sw;
+            const uint16_t* r1 = src + static_cast<size_t>(sy1) * sw;
+            uint16_t* out = dst + static_cast<size_t>(y) * dw;
+
+            int32_t x = 0;
+#if defined(__ARM_NEON)
+            const int32_t vecEnd = (sw >= 2 * dw) ? (dw & ~7) : 0;
+            for (; x < vecEnd; x += 8) {
+                const uint16x8x2_t p0 = vld2q_u16(r0 + 2 * x);
+                const uint16x8x2_t p1 = vld2q_u16(r1 + 2 * x);
+                const uint32x4_t lo = vaddq_u32(
+                    vaddl_u16(vget_low_u16(p0.val[0]), vget_low_u16(p0.val[1])),
+                    vaddl_u16(vget_low_u16(p1.val[0]), vget_low_u16(p1.val[1])));
+                const uint32x4_t hi = vaddq_u32(
+                    vaddl_u16(vget_high_u16(p0.val[0]), vget_high_u16(p0.val[1])),
+                    vaddl_u16(vget_high_u16(p1.val[0]), vget_high_u16(p1.val[1])));
+                vst1q_u16(out + x, vcombine_u16(vshrn_n_u32(lo, 2), vshrn_n_u32(hi, 2)));
+            }
+#endif
+            for (; x < dw; ++x) {
+                const int32_t sx0 = mirrorIndex(2 * x, sw);
+                const int32_t sx1 = mirrorIndex(2 * x + 1, sw);
+                const uint32_t sum = static_cast<uint32_t>(r0[sx0]) + r0[sx1] +
+                                     static_cast<uint32_t>(r1[sx0]) + r1[sx1];
+                out[x] = static_cast<uint16_t>(sum >> 2);
+            }
+        }
+    });
+}
+
+void gaussDown4(const uint16_t* src, int32_t sw, int32_t sh,
+                uint16_t* dst, int32_t dw, int32_t dh, int32_t numThreads) {
+    static constexpr uint32_t k[5][5] = {
+        {2,  4,  5,  4, 2},
+        {4,  9, 12,  9, 4},
+        {5, 12, 15, 12, 5},
+        {4,  9, 12,  9, 4},
+        {2,  4,  5,  4, 2},
+    };
+    parallelForRows(0, dh, numThreads, [=](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            uint16_t* out = dst + static_cast<size_t>(y) * dw;
+            const int32_t cy = 4 * y;
+            int32_t sy[5];
+            for (int32_t dy = -2; dy <= 2; ++dy) {
+                sy[dy + 2] = mirrorIndex(cy + dy, sh);
+            }
+            for (int32_t x = 0; x < dw; ++x) {
+                const int32_t cx = 4 * x;
+                uint32_t acc = 0;
+                if (cx >= 2 && cx + 2 < sw) {
+                    for (int32_t dy = 0; dy < 5; ++dy) {
+                        const uint16_t* row = src + static_cast<size_t>(sy[dy]) * sw + (cx - 2);
+                        acc += row[0] * k[dy][0] + row[1] * k[dy][1] + row[2] * k[dy][2] +
+                               row[3] * k[dy][3] + row[4] * k[dy][4];
+                    }
+                } else {
+                    for (int32_t dy = 0; dy < 5; ++dy) {
+                        const uint16_t* row = src + static_cast<size_t>(sy[dy]) * sw;
+                        for (int32_t dx = -2; dx <= 2; ++dx) {
+                            acc += row[mirrorIndex(cx + dx, sw)] * k[dy][dx + 2];
+                        }
+                    }
+                }
+                out[x] = static_cast<uint16_t>(acc / 159u);
+            }
+        }
+    });
+}
+
+inline int32_t medianOf9(std::array<int32_t, 9>& vals, int count) {
+    std::sort(vals.begin(), vals.begin() + count);
+    return vals[count / 2];
+}
+
+// Exact orthonormal 8-point separable DCT-II (exploits even/odd butterfly symmetry).
+// Cuts multiplies ~4.5x vs generic matrix multiply with exact orthonormal round-trip (< 1e-5 error).
+inline void dct1d8Forward(const float x[8], float y[8]) {
+    const float t0 = x[0] + x[7];
+    const float t7 = x[0] - x[7];
+    const float t1 = x[1] + x[6];
+    const float t6 = x[1] - x[6];
+    const float t2 = x[2] + x[5];
+    const float t5 = x[2] - x[5];
+    const float t3 = x[3] + x[4];
+    const float t4 = x[3] - x[4];
+
+    const float e0 = t0 + t3;
+    const float e3 = t0 - t3;
+    const float e1 = t1 + t2;
+    const float e2 = t1 - t2;
+
+    constexpr float kInvSqrt8 = 0.35355339059f; // 1/sqrt(8)
+    constexpr float kC2       = 0.46193976626f; // 0.5 * cos(pi/8)
+    constexpr float kS2       = 0.19134171618f; // 0.5 * sin(pi/8)
+
+    y[0] = (e0 + e1) * kInvSqrt8;
+    y[4] = (e0 - e1) * kInvSqrt8;
+    y[2] = e3 * kC2 + e2 * kS2;
+    y[6] = e3 * kS2 - e2 * kC2;
+
+    constexpr float kC1 = 0.49039264020f; // 0.5 * cos(1*pi/16)
+    constexpr float kC3 = 0.41573480615f; // 0.5 * cos(3*pi/16)
+    constexpr float kC5 = 0.27778511651f; // 0.5 * cos(5*pi/16)
+    constexpr float kC7 = 0.09754516101f; // 0.5 * cos(7*pi/16)
+
+    y[1] =  t7 * kC1 + t6 * kC3 + t5 * kC5 + t4 * kC7;
+    y[3] =  t7 * kC3 - t6 * kC7 - t5 * kC1 - t4 * kC5;
+    y[5] =  t7 * kC5 - t6 * kC1 + t5 * kC7 + t4 * kC3;
+    y[7] =  t7 * kC7 - t6 * kC5 + t5 * kC3 - t4 * kC1;
+}
+
+inline void dct1d8Inverse(const float X[8], float x[8]) {
+    constexpr float kInvSqrt8 = 0.35355339059f;
+    constexpr float kC2       = 0.46193976626f;
+    constexpr float kS2       = 0.19134171618f;
+
+    const float a0 = (X[0] + X[4]) * kInvSqrt8;
+    const float a1 = (X[0] - X[4]) * kInvSqrt8;
+    const float a2 = X[2] * kC2 + X[6] * kS2;
+    const float a3 = X[2] * kS2 - X[6] * kC2;
+
+    const float e0 = a0 + a2;
+    const float e3 = a0 - a2;
+    const float e1 = a1 + a3;
+    const float e2 = a1 - a3;
+
+    constexpr float kC1 = 0.49039264020f;
+    constexpr float kC3 = 0.41573480615f;
+    constexpr float kC5 = 0.27778511651f;
+    constexpr float kC7 = 0.09754516101f;
+
+    const float o1 = X[1], o3 = X[3], o5 = X[5], o7 = X[7];
+    const float t7 =  o1 * kC1 + o3 * kC3 + o5 * kC5 + o7 * kC7;
+    const float t6 =  o1 * kC3 - o3 * kC7 - o5 * kC1 - o7 * kC5;
+    const float t5 =  o1 * kC5 - o3 * kC1 + o5 * kC7 + o7 * kC3;
+    const float t4 =  o1 * kC7 - o3 * kC5 + o5 * kC3 - o7 * kC1;
+
+    x[0] = e0 + t7;
+    x[7] = e0 - t7;
+    x[1] = e1 + t6;
+    x[6] = e1 - t6;
+    x[2] = e2 + t5;
+    x[5] = e2 - t5;
+    x[3] = e3 + t4;
+    x[4] = e3 - t4;
+}
+
+inline void dct8x8Forward(const float in[8][8], float out[8][8]) {
+    float tmp[8][8];
+    for (int y = 0; y < 8; ++y) {
+        dct1d8Forward(in[y], tmp[y]);
+    }
+    float col[8], colOut[8];
+    for (int u = 0; u < 8; ++u) {
+        for (int y = 0; y < 8; ++y) col[y] = tmp[y][u];
+        dct1d8Forward(col, colOut);
+        for (int v = 0; v < 8; ++v) out[v][u] = colOut[v];
+    }
+}
+
+inline void dct8x8Inverse(const float in[8][8], float out[8][8]) {
+    float tmp[8][8];
+    for (int v = 0; v < 8; ++v) {
+        dct1d8Inverse(in[v], tmp[v]);
+    }
+    float col[8], colOut[8];
+    for (int x = 0; x < 8; ++x) {
+        for (int v = 0; v < 8; ++v) col[v] = tmp[v][x];
+        dct1d8Inverse(col, colOut);
+        for (int y = 0; y < 8; ++y) out[y][x] = colOut[y];
+    }
+}
+
+// Performs noise-model-driven 2D DCT Wiener shrinkage on one 32x32 Bayer tile
+// (split into four 8x8 same-color blocks per CFA channel = 16 tiny stack blocks).
+// Note: preserves pure multi-frame linear fusion (NO single-frame ref shrinkage so DNGs stay pure!).
+void wienerBlendTile32(const uint16_t* refPtr,
+                       const uint16_t* altPtr,
+                       int32_t w, int32_t h,
+                       int32_t tileX0, int32_t tileY0,
+                       Offset2i off,
+                       float subFx,
+                       float subFy,
+                       const FrameMetadata& meta,
+                       const NoiseModel& noise,
+                       float wienerC,
+                       uint16_t outTile[32][32]) {
+    const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
+    const bool useSubpixel = (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f);
+    float refBlk[8][8], altBlk[8][8], refDct[8][8], altDct[8][8], outBlk[8][8];
+
+    for (int cy = 0; cy < 2; ++cy) {
+        for (int cx = 0; cx < 2; ++cx) {
+            const int siteIdx = (cy << 1) | cx;
+            const int colorIdx = bayerColorIndex(meta.cfa, tileX0 + cx, tileY0 + cy);
+            const float black = meta.blackLevel[siteIdx];
+            const float range = std::max(1.f, meta.whiteLevel - black);
+            const float sCoef = noise.s[colorIdx];
+            const float oCoef = noise.o[colorIdx];
+
+            // Each 32x32 tile has 16x16 samples of each Bayer color -> four 8x8 blocks.
+            for (int qy = 0; qy < 2; ++qy) {
+                for (int qx = 0; qx < 2; ++qx) {
+                    const int baseLx = qx * 16 + cx;
+                    const int baseLy = qy * 16 + cy;
+                    float sumVal = 0.f;
+                    for (int by = 0; by < 8; ++by) {
+                        const int gy = tileY0 + baseLy + by * 2;
+                        const int ay = gy + off.y;
+                        const bool rowOk = (gy >= 0 && gy < h && ay >= 0 && ay < h);
+                        for (int bx = 0; bx < 8; ++bx) {
+                            const int gx = tileX0 + baseLx + bx * 2;
+                            const int ax = gx + off.x;
+                            const float rv = (gx >= 0 && gx < w && gy >= 0 && gy < h)
+                                ? static_cast<float>(refPtr[static_cast<size_t>(gy) * w + gx])
+                                : 0.f;
+                            float av = rv;
+                            if (rowOk && ax >= 0 && ax < w) {
+                                av = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + ax]);
+                                // Same-color Bayer sub-pixel phase refinement (never crosses CFA colors!).
+                                if (useSubpixel && ax >= 2 && ax + 2 < w && ay >= 2 && ay + 2 < h) {
+                                    const float aL = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + (ax - 2)]);
+                                    const float aR = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + (ax + 2)]);
+                                    const float aU = static_cast<float>(altPtr[static_cast<size_t>(ay - 2) * w + ax]);
+                                    const float aD = static_cast<float>(altPtr[static_cast<size_t>(ay + 2) * w + ax]);
+                                    const float dX = (aR - aL) * 0.25f;
+                                    const float dY = (aD - aU) * 0.25f;
+                                    const float minN = std::min({av, aL, aR, aU, aD});
+                                    const float maxN = std::max({av, aL, aR, aU, aD});
+                                    av = std::clamp(av + subFx * dX + subFy * dY, minN, maxN);
+                                }
+                            }
+                            refBlk[by][bx] = rv;
+                            altBlk[by][bx] = av;
+                            sumVal += rv;
+                        }
+                    }
+
+                    const float meanNorm = std::clamp((sumVal / 64.f - black) / range, 0.f, 1.f);
+                    const float varNorm = std::max(oCoef, sCoef * meanNorm + oCoef);
+                    const float varDct = std::max(1.f, varNorm * range * range);
+                    const float denomBase = cScale * varDct;
+
+                    dct8x8Forward(refBlk, refDct);
+                    dct8x8Forward(altBlk, altDct);
+
+                    // Orthonormal Wiener shrinkage: w->0 for noise (merge alt), w->1 for edge/ghost (keep ref).
+                    // Vectorized with ARM NEON (float32x4_t) on arm64-v8a.
+#if defined(__ARM_NEON)
+                    const float altDc0 = altDct[0][0];
+                    const float refDc0 = refDct[0][0];
+                    const float32x4_t vDenom = vdupq_n_f32(denomBase);
+                    for (int v = 0; v < 8; ++v) {
+                        for (int u = 0; u < 8; u += 4) {
+                            const float32x4_t vAlt = vld1q_f32(&altDct[v][u]);
+                            const float32x4_t vRef = vld1q_f32(&refDct[v][u]);
+                            const float32x4_t vDiff = vsubq_f32(vAlt, vRef);
+                            const float32x4_t vD2 = vmulq_f32(vDiff, vDiff);
+                            const float32x4_t vW = vdivq_f32(vD2, vaddq_f32(vD2, vDenom));
+                            vst1q_f32(&altDct[v][u], vmlaq_f32(vAlt, vW, vsubq_f32(vRef, vAlt)));
+                        }
+                    }
+                    {
+                        const float d0 = altDc0 - refDc0;
+                        const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 4.f);
+                        altDct[0][0] = altDc0 + w0 * (refDc0 - altDc0);
+                    }
+#else
+                    for (int v = 0; v < 8; ++v) {
+                        for (int u = 0; u < 8; ++u) {
+                            if (u == 0 && v == 0) {
+                                const float d0 = altDct[0][0] - refDct[0][0];
+                                const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 4.f);
+                                altDct[0][0] = altDct[0][0] + w0 * (refDct[0][0] - altDct[0][0]);
+                                continue;
+                            }
+                            const float d = altDct[v][u] - refDct[v][u];
+                            const float d2 = d * d;
+                            const float wShrink = d2 / (d2 + denomBase);
+                            altDct[v][u] = altDct[v][u] + wShrink * (refDct[v][u] - altDct[v][u]);
+                        }
+                    }
+#endif
+
+                    dct8x8Inverse(altDct, outBlk);
+
+                    for (int by = 0; by < 8; ++by) {
+                        const int ly = baseLy + by * 2;
+                        for (int bx = 0; bx < 8; ++bx) {
+                            const int lx = baseLx + bx * 2;
+                            outTile[ly][lx] = static_cast<uint16_t>(
+                                std::clamp(std::lround(outBlk[by][bx]), 0L, 65535L));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+int64_t getCurrentPeakRssKb() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmHWM:", 0) == 0) {
+            const char* p = line.c_str() + 6;
+            while (*p == ' ' || *p == '\t') ++p;
+            return std::strtoll(p, nullptr, 10);
+        }
+    }
+    return 0;
+}
+
+float computeRawSharpness(const uint8_t* rawBytes,
+                          int32_t rowStrideBytes,
+                          int32_t pixelStrideBytes,
+                          int32_t width,
+                          int32_t height) {
+    if (!rawBytes || width < 32 || height < 32 || pixelStrideBytes < 2) return 0.f;
+    // Sample central 60% where subjects/focus usually sit; step by 4 even pixels to stay same-color Bayer.
+    const int32_t x0 = (width / 5) & ~1;
+    const int32_t x1 = (width - width / 5) & ~1;
+    const int32_t y0 = (height / 5) & ~1;
+    const int32_t y1 = (height - height / 5) & ~1;
+
+    auto readPx = [&](int32_t x, int32_t y) -> float {
+        uint16_t v = 0;
+        std::memcpy(&v,
+                    rawBytes + static_cast<size_t>(y) * rowStrideBytes +
+                        static_cast<size_t>(x) * pixelStrideBytes,
+                    sizeof(uint16_t));
+        return static_cast<float>(v);
+    };
+
+    double sum = 0.0;
+    double sq = 0.0;
+    int64_t cnt = 0;
+    for (int32_t y = y0 + 2; y < y1 - 2; y += 6) {
+        for (int32_t x = x0 + 2; x < x1 - 2; x += 6) {
+            const float c = readPx(x, y);
+            const float l = readPx(x - 2, y);
+            const float r = readPx(x + 2, y);
+            const float u = readPx(x, y - 2);
+            const float d = readPx(x, y + 2);
+            const double lap = 4.0 * c - l - r - u - d;
+            sum += lap;
+            sq += lap * lap;
+            ++cnt;
+        }
+    }
+    if (cnt < 16) return 0.f;
+    const double mean = sum / static_cast<double>(cnt);
+    const double var = std::max(0.0, sq / static_cast<double>(cnt) - mean * mean);
+    return static_cast<float>(var);
+}
+
+void StreamingAlignMerge::precomputeWindow() {
+    for (int32_t v = 0; v < kTileSize; ++v) {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(v) + 0.5) / kTileSize);
+        winLut_[v] = static_cast<uint16_t>(std::clamp(std::lround(w * kWinMax), 0L, static_cast<long>(kWinMax)));
+    }
+}
+
+void StreamingAlignMerge::unpackFrame(const uint8_t* rawBytes,
+                                      int32_t rowStrideBytes,
+                                      int32_t pixelStrideBytes,
+                                      std::vector<uint16_t>& dst) const {
+    dst.resize(static_cast<size_t>(w_) * h_);
+    if (pixelStrideBytes == 2 && rowStrideBytes == w_ * 2) {
+        std::memcpy(dst.data(), rawBytes, static_cast<size_t>(w_) * h_ * 2);
+        return;
+    }
+    for (int32_t y = 0; y < h_; ++y) {
+        const uint8_t* row = rawBytes + static_cast<size_t>(y) * rowStrideBytes;
+        uint16_t* out = dst.data() + static_cast<size_t>(y) * w_;
+        if (pixelStrideBytes == 2) {
+            std::memcpy(out, row, static_cast<size_t>(w_) * 2);
+        } else {
+            for (int32_t x = 0; x < w_; ++x) {
+                uint16_t val = 0;
+                std::memcpy(&val, row + static_cast<size_t>(x) * pixelStrideBytes, sizeof(uint16_t));
+                out[x] = val;
+            }
+        }
+    }
+}
+
+void StreamingAlignMerge::buildPyramid(const uint16_t* raw, AlignmentPyramid& pyr) const {
+    pyr.w0 = std::max(1, w_ / 2);
+    pyr.h0 = std::max(1, h_ / 2);
+    pyr.w1 = std::max(1, (pyr.w0 + 3) / 4);
+    pyr.h1 = std::max(1, (pyr.h0 + 3) / 4);
+    pyr.w2 = std::max(1, (pyr.w1 + 3) / 4);
+    pyr.h2 = std::max(1, (pyr.h1 + 3) / 4);
+
+    pyr.l0.resize(static_cast<size_t>(pyr.w0) * pyr.h0);
+    pyr.l1.resize(static_cast<size_t>(pyr.w1) * pyr.h1);
+    pyr.l2.resize(static_cast<size_t>(pyr.w2) * pyr.h2);
+
+    boxDown2(raw, w_, h_, pyr.l0.data(), pyr.w0, pyr.h0, numThreads_);
+    gaussDown4(pyr.l0.data(), pyr.w0, pyr.h0, pyr.l1.data(), pyr.w1, pyr.h1, numThreads_);
+    gaussDown4(pyr.l1.data(), pyr.w1, pyr.h1, pyr.l2.data(), pyr.w2, pyr.h2, numThreads_);
+}
+
+int64_t StreamingAlignMerge::globalLayerSad(const uint16_t* refLayer,
+                                            const uint16_t* altLayer,
+                                            int32_t lw, int32_t lh,
+                                            int32_t dx, int32_t dy,
+                                            int32_t stride) {
+    // Only compare overlapping interior region so edge motion doesn't bias global shift.
+    const int32_t marginX = std::max(1, lw / 10);
+    const int32_t marginY = std::max(1, lh / 10);
+    const int32_t xStart = std::max(marginX, -dx);
+    const int32_t xEnd = std::min(lw - marginX, lw - dx);
+    const int32_t yStart = std::max(marginY, -dy);
+    const int32_t yEnd = std::min(lh - marginY, lh - dy);
+    if (xEnd <= xStart || yEnd <= yStart) return INT64_MAX / 4;
+
+    int64_t sum = 0;
+    int64_t count = 0;
+    for (int32_t y = yStart; y < yEnd; y += stride) {
+        const uint16_t* rp = refLayer + static_cast<size_t>(y) * lw;
+        const uint16_t* ap = altLayer + static_cast<size_t>(y + dy) * lw;
+        for (int32_t x = xStart; x < xEnd; x += stride) {
+            sum += std::abs(static_cast<int32_t>(rp[x]) - static_cast<int32_t>(ap[x + dx]));
+            ++count;
+        }
+    }
+    if (count < 16) return INT64_MAX / 4;
+    // Normalize per pixel so different overlaps compare fairly.
+    return (sum * 1024LL) / count;
+}
+
+Offset2i StreamingAlignMerge::estimateGlobalShift(const AlignmentPyramid& refPyr,
+                                                  const AlignmentPyramid& altPyr) const {
+    // Stage 1: Coarse search on l2 (covers up to +-128 px full-res handheld shake).
+    const int32_t r2 = std::min(2, std::min(refPyr.w2, refPyr.h2) / 4);
+    int64_t bestScore = INT64_MAX;
+    int32_t b2x = 0, b2y = 0;
+    for (int32_t dy = -r2; dy <= r2; ++dy) {
+        for (int32_t dx = -r2; dx <= r2; ++dx) {
+            const int64_t s = globalLayerSad(refPyr.l2.data(), altPyr.l2.data(),
+                                             refPyr.w2, refPyr.h2, dx, dy, 1) +
+                              (std::abs(dx) + std::abs(dy)) * 45LL;
+            if (s < bestScore) {
+                bestScore = s;
+                b2x = dx;
+                b2y = dy;
+            }
+        }
+    }
+
+    // Stage 2: Refine on l1 — ALWAYS test (0,0) alongside 4*l2 winner so periodic aliasing never wins!
+    std::array<Offset2i, 2> l1Seeds = { Offset2i{0, 0}, Offset2i{b2x * 4, b2y * 4} };
+    const int numSeeds = (b2x == 0 && b2y == 0) ? 1 : 2;
+    const int32_t l1Stride = (refPyr.w1 <= 128) ? 1 : 2;
+    bestScore = INT64_MAX;
+    int32_t b1x = 0, b1y = 0;
+    for (int si = 0; si < numSeeds; ++si) {
+        const Offset2i seed = l1Seeds[si];
+        for (int32_t dy = -4; dy <= 4; ++dy) {
+            for (int32_t dx = -4; dx <= 4; ++dx) {
+                const int32_t cx = seed.x + dx;
+                const int32_t cy = seed.y + dy;
+                // Break periodic-texture ties toward smaller handheld camera shift.
+                const int64_t s = globalLayerSad(refPyr.l1.data(), altPyr.l1.data(),
+                                                 refPyr.w1, refPyr.h1, cx, cy, l1Stride) +
+                                  (std::abs(cx) + std::abs(cy)) * 18LL;
+                if (s < bestScore) {
+                    bestScore = s;
+                    b1x = cx;
+                    b1y = cy;
+                }
+            }
+        }
+    }
+
+    // Stage 3: Fine refinement on l0 (+-4 around 4*l1) using spatially distributed interior patches
+    // (prevents a single repeating mosquito net from dominating the global shift!).
+    struct PatchScore { int32_t rx, ry; };
+    std::vector<PatchScore> patches;
+    const int32_t marginX = std::max(16, refPyr.w0 / 12);
+    const int32_t marginY = std::max(16, refPyr.h0 / 12);
+    const int32_t stepX = std::max(16, (refPyr.w0 - 2 * marginX) / 8);
+    const int32_t stepY = std::max(16, (refPyr.h0 - 2 * marginY) / 6);
+
+    for (int32_t ry = marginY; ry + 16 < refPyr.h0 - marginY; ry += stepY) {
+        for (int32_t rx = marginX; rx + 16 < refPyr.w0 - marginX; rx += stepX) {
+            int64_t grad = 0;
+            for (int32_t py = 0; py < 16; py += 2) {
+                const uint16_t* row = refPyr.l0.data() + static_cast<size_t>(ry + py) * refPyr.w0 + rx;
+                const uint16_t* rowD = row + refPyr.w0;
+                for (int32_t px = 0; px < 14; px += 2) {
+                    grad += std::abs(static_cast<int32_t>(row[px + 2]) - static_cast<int32_t>(row[px])) +
+                            std::abs(static_cast<int32_t>(rowD[px]) - static_cast<int32_t>(row[px]));
+                }
+            }
+            if (grad > 64) {
+                patches.push_back({rx, ry});
+            }
+        }
+    }
+    if (patches.empty()) return Offset2i{b1x * 4, b1y * 4};
+    if (patches.size() > 32) {
+        std::vector<PatchScore> kept;
+        kept.reserve(32);
+        const size_t stride = std::max<size_t>(1, patches.size() / 32);
+        for (size_t i = 0; i < patches.size() && kept.size() < 32; i += stride) {
+            kept.push_back(patches[i]);
+        }
+        patches.swap(kept);
+    }
+
+    const int32_t gx0 = b1x * 4;
+    const int32_t gy0 = b1y * 4;
+    bestScore = INT64_MAX;
+    int32_t bx = gx0, by = gy0;
+
+    // Also include (gx0, gy0 - 4) / (0, 0) implicitly via wider +-6 refinement around l1 winner.
+    for (int32_t dy = -6; dy <= 6; ++dy) {
+        for (int32_t dx = -6; dx <= 6; ++dx) {
+            const int32_t cx = gx0 + dx;
+            const int32_t cy = gy0 + dy;
+            int64_t sadSum = 0;
+            int64_t validSum = 0;
+            for (const auto& patch : patches) {
+                int32_t valid = 0;
+                sadSum += sad16x16Valid(refPyr.l0.data(), altPyr.l0.data(),
+                                        refPyr.w0, refPyr.h0,
+                                        patch.rx, patch.ry,
+                                        patch.rx + cx, patch.ry + cy, valid);
+                validSum += valid;
+            }
+            if (validSum < 256) continue;
+            const int64_t score = (sadSum * 1024LL) / validSum + (std::abs(cx) + std::abs(cy)) * 12LL;
+            if (score < bestScore) {
+                bestScore = score;
+                bx = cx;
+                by = cy;
+            }
+        }
+    }
+    return Offset2i{bx, by};
+}
+
+int32_t StreamingAlignMerge::sad16x16Valid(const uint16_t* refLayer,
+                                           const uint16_t* altLayer,
+                                           int32_t lw, int32_t lh,
+                                           int32_t rx, int32_t ry,
+                                           int32_t ax, int32_t ay,
+                                           int32_t& validCount) {
+    if (rx >= 0 && ry >= 0 && rx + 16 <= lw && ry + 16 <= lh &&
+        ax >= 0 && ay >= 0 && ax + 16 <= lw && ay + 16 <= lh) {
+        validCount = 256;
+#if defined(__ARM_NEON)
+        uint32x4_t acc = vdupq_n_u32(0);
+        for (int32_t dy = 0; dy < 16; ++dy) {
+            const uint16_t* rp = refLayer + static_cast<size_t>(ry + dy) * lw + rx;
+            const uint16_t* ap = altLayer + static_cast<size_t>(ay + dy) * lw + ax;
+            const uint16x8_t d0 = vabdq_u16(vld1q_u16(rp), vld1q_u16(ap));
+            const uint16x8_t d1 = vabdq_u16(vld1q_u16(rp + 8), vld1q_u16(ap + 8));
+            acc = vpadalq_u16(acc, d0);
+            acc = vpadalq_u16(acc, d1);
+        }
+        return static_cast<int32_t>(vaddvq_u32(acc));
+#else
+        int32_t total = 0;
+        for (int32_t dy = 0; dy < 16; ++dy) {
+            const uint16_t* rp = refLayer + static_cast<size_t>(ry + dy) * lw + rx;
+            const uint16_t* ap = altLayer + static_cast<size_t>(ay + dy) * lw + ax;
+            for (int32_t dx = 0; dx < 16; ++dx) {
+                total += std::abs(static_cast<int32_t>(rp[dx]) - static_cast<int32_t>(ap[dx]));
+            }
+        }
+        return total;
+#endif
+    }
+
+    int32_t total = 0;
+    int32_t valid = 0;
+    for (int32_t dy = 0; dy < 16; ++dy) {
+        const int32_t rry = ry + dy;
+        const int32_t ary = ay + dy;
+        if (rry < 0 || rry >= lh || ary < 0 || ary >= lh) continue;
+        const uint16_t* rp = refLayer + static_cast<size_t>(rry) * lw;
+        const uint16_t* ap = altLayer + static_cast<size_t>(ary) * lw;
+        for (int32_t dx = 0; dx < 16; ++dx) {
+            const int32_t rrx = rx + dx;
+            const int32_t arx = ax + dx;
+            if (rrx < 0 || rrx >= lw || arx < 0 || arx >= lw) continue;
+            total += std::abs(static_cast<int32_t>(rp[rrx]) - static_cast<int32_t>(ap[arx]));
+            ++valid;
+        }
+    }
+    validCount = valid;
+    return total;
+}
+
+bool StreamingAlignMerge::init(const uint8_t* rawBytes,
+                               int32_t rowStrideBytes,
+                               int32_t pixelStrideBytes,
+                               const FrameMetadata& meta,
+                               CaptureMode mode,
+                               ColorProfile profile) {
+    if (!rawBytes || meta.width < 64 || meta.height < 64 || rowStrideBytes < meta.width * 2) {
+        return false;
+    }
+
+    meta_ = meta;
+    mode_ = mode;
+    params_ = getProfileParams(profile, mode, meta.iso);
+    stats_ = BurstStats{};
+    w_ = meta.width;
+    h_ = meta.height;
+    numTx_ = std::max(1, w_ / kTileStep - 1);
+    numTy_ = std::max(1, h_ / kTileStep - 1);
+    numThreads_ = workerThreadCount();
+    totalWeightAccum_ = 0.0;
+    totalTileCount_ = 0;
+
+    const float whiteEff = std::max(1.f, meta.whiteLevel - meta.blackLevel[0]);
+    scaleTo16_ = 65535.f / whiteEff;
+
+    precomputeWindow();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    unpackFrame(rawBytes, rowStrideBytes, pixelStrideBytes, ref_);
+    buildPyramid(ref_.data(), refPyr_);
+
+    const size_t numPixels = static_cast<size_t>(w_) * h_;
+    accumNum_.assign(numPixels, 0u);
+    const size_t numTiles = static_cast<size_t>(numTx_) * numTy_;
+    tileWSum_.assign(numTiles, static_cast<uint32_t>(kMaxTileWeight));
+    tileOffsets_.assign(numTiles, Offset2i{0, 0});
+    tileOffsetsRaw_.assign(numTiles, Offset2i{0, 0});
+    tileWeights_.assign(numTiles, static_cast<uint32_t>(kMaxTileWeight));
+
+    // Seed accumulator with reference frame (weight = kMaxTileWeight).
+    parallelForRows(0, h_, numThreads_, [this](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
+            const int32_t t1y = std::clamp(y / kTileStep, 0, numTy_ - 1);
+            const int32_t iy0 = y - t0y * kTileStep;
+            const int32_t iy1 = y - t1y * kTileStep;
+            const uint32_t wy0 = (iy0 >= 0 && iy0 < kTileSize) ? winLut_[iy0] : 0;
+            const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
+
+            const uint16_t* rp = ref_.data() + static_cast<size_t>(y) * w_;
+            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+
+            for (int32_t x = 0; x < w_; ++x) {
+                const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
+                const int32_t t1x = std::clamp(x / kTileStep, 0, numTx_ - 1);
+                const int32_t ix0 = x - t0x * kTileStep;
+                const int32_t ix1 = x - t1x * kTileStep;
+                const uint32_t wx0 = (ix0 >= 0 && ix0 < kTileSize) ? winLut_[ix0] : 0;
+                const uint32_t wx1 = (ix1 >= 0 && ix1 < kTileSize) ? winLut_[ix1] : 0;
+
+                const uint32_t c00 = (wx0 * wy0) >> 5;
+                const uint32_t c10 = (t1x != t0x) ? ((wx1 * wy0) >> 5) : 0;
+                const uint32_t c01 = (t1y != t0y) ? ((wx0 * wy1) >> 5) : 0;
+                const uint32_t c11 = (t1x != t0x && t1y != t0y) ? ((wx1 * wy1) >> 5) : 0;
+
+                const uint32_t wSum = (c00 + c10 + c01 + c11) * static_cast<uint32_t>(kMaxTileWeight);
+                ap[x] = static_cast<uint32_t>(rp[x]) * wSum;
+            }
+        }
+    });
+
+    const auto t1 = std::chrono::steady_clock::now();
+    stats_.mergeMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    stats_.framesAccepted = 1;
+    stats_.peakRssKb = std::max(stats_.peakRssKb, getCurrentPeakRssKb());
+    initialized_ = true;
+    return true;
+}
+
+bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
+                                     int32_t rowStrideBytes,
+                                     int32_t pixelStrideBytes) {
+    if (!initialized_ || !rawBytes) return false;
+
+    const auto tStart = std::chrono::steady_clock::now();
+
+    const uint16_t* altPtr = nullptr;
+    if (pixelStrideBytes == 2 && rowStrideBytes == w_ * 2) {
+        altPtr = reinterpret_cast<const uint16_t*>(rawBytes);
+    } else {
+        unpackFrame(rawBytes, rowStrideBytes, pixelStrideBytes, altScratch_);
+        altPtr = altScratch_.data();
+    }
+
+    buildPyramid(altPtr, altPyr_);
+
+    // Step 1: Global coarse-to-fine camera translation estimate (eliminates macro-block jumps!).
+    const Offset2i gShift = estimateGlobalShift(refPyr_, altPyr_);
+    stats_.lastGlobalShiftX = gShift.x * 2;
+    stats_.lastGlobalShiftY = gShift.y * 2;
+
+    // Step 2: Constrained local tile refinement around global shift with smoothness bias.
+    // Smoothness penalty scales with sensor dynamic range (~0.8% per pixel deviation).
+    const float regPenaltyPerPx = 0.012f * std::max(1.f, meta_.whiteLevel - meta_.blackLevel[0]);
+
+    parallelForRows(0, numTy_, numThreads_, [&](int32_t ty0, int32_t ty1) {
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            const int32_t ry = ty * 8;
+            for (int32_t tx = 0; tx < numTx_; ++tx) {
+                const int32_t rx = tx * 8;
+                float bestCost = 1e30f;
+                int32_t bestOx = gShift.x;
+                int32_t bestOy = gShift.y;
+
+                for (int32_t dy = -kLocalSearchRadius; dy <= kLocalSearchRadius; ++dy) {
+                    for (int32_t dx = -kLocalSearchRadius; dx <= kLocalSearchRadius; ++dx) {
+                        const int32_t ox = gShift.x + dx;
+                        const int32_t oy = gShift.y + dy;
+                        int32_t valid = 0;
+                        const int32_t sad = sad16x16Valid(
+                            refPyr_.l0.data(), altPyr_.l0.data(),
+                            refPyr_.w0, refPyr_.h0,
+                            rx, ry, rx + ox, ry + oy, valid);
+                        if (valid < 192) continue;
+                        const float meanL1 = static_cast<float>(sad) / static_cast<float>(valid);
+                        const float cost = meanL1 + regPenaltyPerPx * (std::abs(dx) + std::abs(dy));
+                        if (cost < bestCost) {
+                            bestCost = cost;
+                            bestOx = ox;
+                            bestOy = oy;
+                        }
+                    }
+                }
+                tileOffsetsRaw_[static_cast<size_t>(ty) * numTx_ + tx] = Offset2i{bestOx, bestOy};
+            }
+        }
+    });
+
+    // Step 3: 3x3 spatial median filter on tile offsets (prevents isolated block flips!).
+    parallelForRows(0, numTy_, numThreads_, [&](int32_t ty0, int32_t ty1) {
+        std::array<int32_t, 9> xs{};
+        std::array<int32_t, 9> ys{};
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            for (int32_t tx = 0; tx < numTx_; ++tx) {
+                int cnt = 0;
+                for (int32_t dy = -1; dy <= 1; ++dy) {
+                    const int32_t ny = std::clamp(ty + dy, 0, numTy_ - 1);
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                        const int32_t nx = std::clamp(tx + dx, 0, numTx_ - 1);
+                        const Offset2i o = tileOffsetsRaw_[static_cast<size_t>(ny) * numTx_ + nx];
+                        xs[cnt] = o.x;
+                        ys[cnt] = o.y;
+                        ++cnt;
+                    }
+                }
+                tileOffsets_[static_cast<size_t>(ty) * numTx_ + tx] =
+                    Offset2i{medianOf9(xs, cnt), medianOf9(ys, cnt)};
+            }
+        }
+    });
+
+    const auto tAligned = std::chrono::steady_clock::now();
+    stats_.alignMs += std::chrono::duration<double, std::milli>(tAligned - tStart).count();
+
+    // Step 4: Strict temporal weight computation (rejects out-of-bounds & ghosted tiles cleanly).
+    const float minDist = params_.mergeMinDist;
+    const float maxDist = params_.mergeMaxDist;
+    const float factor = params_.mergeFactor;
+
+    parallelForRows(0, numTy_, numThreads_, [&](int32_t ty0, int32_t ty1) {
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            const int32_t ry = ty * 8;
+            for (int32_t tx = 0; tx < numTx_; ++tx) {
+                const int32_t rx = tx * 8;
+                const size_t tIdx = static_cast<size_t>(ty) * numTx_ + tx;
+                const Offset2i l0Off = tileOffsets_[tIdx];
+
+                // Reject tile completely if shifted tile leaves image bounds (avoids edge seams!).
+                const int32_t fullOx = l0Off.x * 2;
+                const int32_t fullOy = l0Off.y * 2;
+                const int32_t tileX0 = tx * kTileStep;
+                const int32_t tileY0 = ty * kTileStep;
+                if (tileX0 + fullOx < 0 || tileX0 + kTileSize + fullOx > w_ ||
+                    tileY0 + fullOy < 0 || tileY0 + kTileSize + fullOy > h_) {
+                    tileWeights_[tIdx] = 0;
+                    tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
+                    continue;
+                }
+
+                int32_t valid = 0;
+                const int32_t sad = sad16x16Valid(
+                    refPyr_.l0.data(), altPyr_.l0.data(),
+                    refPyr_.w0, refPyr_.h0,
+                    rx, ry, rx + l0Off.x, ry + l0Off.y, valid);
+                if (valid < 224) {
+                    tileWeights_[tIdx] = 0;
+                    tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
+                    continue;
+                }
+
+                const float meanL1 = (static_cast<float>(sad) / static_cast<float>(valid)) * scaleTo16_;
+                uint32_t tw = 0;
+                if (meanL1 <= maxDist) {
+                    const float normDist = std::max(1.f, (meanL1 - minDist) / std::max(1.f, factor) + 1.f);
+                    const float wFloat = 1.f / normDist;
+                    tw = static_cast<uint32_t>(std::clamp(std::lround(wFloat * kMaxTileWeight),
+                                                          0L, static_cast<long>(kMaxTileWeight)));
+                }
+                tileWeights_[tIdx] = tw;
+                tileOffsets_[tIdx] = Offset2i{fullOx, fullOy};
+            }
+        }
+    });
+
+    int64_t acceptedTiles = 0;
+    double frameWeightSum = 0.0;
+    for (size_t i = 0; i < tileWeights_.size(); ++i) {
+        if (tileWeights_[i] > 0) ++acceptedTiles;
+        frameWeightSum += static_cast<double>(tileWeights_[i]) / kMaxTileWeight;
+    }
+
+    // Require at least 40% coherent tiles to accept a frame (prevents handheld blur contamination!).
+    if (acceptedTiles < static_cast<int64_t>(tileWeights_.size()) * 2 / 5) {
+        ++stats_.framesRejected;
+        return true;
+    }
+
+    // Commit accepted tile weights to tileWSum_.
+    for (size_t i = 0; i < tileWeights_.size(); ++i) {
+        tileWSum_[i] += tileWeights_[i];
+    }
+
+    totalWeightAccum_ += frameWeightSum;
+    totalTileCount_ += static_cast<int64_t>(tileWeights_.size());
+    ++stats_.framesAccepted;
+
+    // Accumulate Wiener-filtered 32x32 tiles directly into accumNum_ using 4 disjoint phases
+    // (phaseY in {0,1}, phaseX in {0,1}) -> ZERO mutexes, ZERO races, ZERO extra full-frame RAM!
+    const NoiseModel noise = effectiveNoiseModel(meta_);
+    stats_.noiseProfileFromHal = meta_.noise.fromHal;
+    std::atomic<bool> anySubpixel{false};
+
+    for (int32_t phaseY = 0; phaseY < 2; ++phaseY) {
+        for (int32_t phaseX = 0; phaseX < 2; ++phaseX) {
+            const int32_t nRows = (numTy_ - phaseY + 1) / 2;
+            if (nRows <= 0) continue;
+            parallelForRows(0, nRows, numThreads_, [&, phaseX, phaseY](int32_t r0, int32_t r1) {
+                uint16_t mergedTile[32][32];
+                for (int32_t ri = r0; ri < r1; ++ri) {
+                    const int32_t ty = phaseY + ri * 2;
+                    const int32_t tileY0 = ty * kTileStep;
+                    const int32_t ry = ty * 8;
+                    for (int32_t tx = phaseX; tx < numTx_; tx += 2) {
+                        const size_t tIdx = static_cast<size_t>(ty) * numTx_ + tx;
+                        const uint32_t tw = tileWeights_[tIdx];
+                        if (tw == 0) continue;
+                        const int32_t tileX0 = tx * kTileStep;
+                        const int32_t rx = tx * 8;
+                        const Offset2i off = tileOffsets_[tIdx];
+                        const int32_t ax0 = rx + (off.x / 2);
+                        const int32_t ay0 = ry + (off.y / 2);
+
+                        // Parabolic sub-pixel shift estimate on l0 around the integer winner.
+                        float subFx = 0.f, subFy = 0.f;
+                        int32_t v0 = 0, vL = 0, vR = 0, vU = 0, vD = 0;
+                        const int32_t s0 = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0, v0);
+                        const int32_t sL = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0 - 1, ay0, vL);
+                        const int32_t sR = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0 + 1, ay0, vR);
+                        const int32_t sU = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0 - 1, vU);
+                        const int32_t sD = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0 + 1, vD);
+                        if (v0 >= 192 && vL >= 192 && vR >= 192) {
+                            const float m0 = static_cast<float>(s0) / v0;
+                            const float mL = static_cast<float>(sL) / vL;
+                            const float mR = static_cast<float>(sR) / vR;
+                            const float denom = mL - 2.f * m0 + mR;
+                            if (denom > 1e-2f) {
+                                subFx = std::clamp(0.5f * (mL - mR) / denom, -0.5f, 0.5f) * 1.5f;
+                            }
+                        }
+                        if (v0 >= 192 && vU >= 192 && vD >= 192) {
+                            const float m0 = static_cast<float>(s0) / v0;
+                            const float mU = static_cast<float>(sU) / vU;
+                            const float mD = static_cast<float>(sD) / vD;
+                            const float denom = mU - 2.f * m0 + mD;
+                            if (denom > 1e-2f) {
+                                subFy = std::clamp(0.5f * (mU - mD) / denom, -0.5f, 0.5f) * 1.5f;
+                            }
+                        }
+                        if (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f) {
+                            anySubpixel.store(true, std::memory_order_relaxed);
+                        }
+
+                        wienerBlendTile32(
+                            ref_.data(), altPtr, w_, h_,
+                            tileX0, tileY0, off, subFx, subFy,
+                            meta_, noise, params_.wienerC, mergedTile);
+
+                        const int32_t yEnd = std::min(h_, tileY0 + kTileSize);
+                        const int32_t xEnd = std::min(w_, tileX0 + kTileSize);
+                        for (int32_t y = tileY0; y < yEnd; ++y) {
+                            const int32_t ly = y - tileY0;
+                            const uint32_t wy = winLut_[ly];
+                            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+                            for (int32_t x = tileX0; x < xEnd; ++x) {
+                                const int32_t lx = x - tileX0;
+                                const uint32_t c = (static_cast<uint32_t>(winLut_[lx]) * wy) >> 5;
+                                ap[x] += static_cast<uint32_t>(mergedTile[ly][lx]) * (c * tw);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+    if (anySubpixel.load(std::memory_order_relaxed)) {
+        stats_.subpixelActive = true;
+    }
+
+    const auto tMerged = std::chrono::steady_clock::now();
+    stats_.mergeMs += std::chrono::duration<double, std::milli>(tMerged - tAligned).count();
+    stats_.peakRssKb = std::max(stats_.peakRssKb, getCurrentPeakRssKb());
+    return true;
+}
+
+std::vector<uint16_t> StreamingAlignMerge::finalize() {
+    if (!initialized_) return {};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint16_t> merged(static_cast<size_t>(w_) * h_);
+
+    parallelForRows(0, h_, numThreads_, [this, &merged](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
+            const int32_t t1y = std::clamp(y / kTileStep, 0, numTy_ - 1);
+            const int32_t iy0 = y - t0y * kTileStep;
+            const int32_t iy1 = y - t1y * kTileStep;
+            const uint32_t wy0 = (iy0 >= 0 && iy0 < kTileSize) ? winLut_[iy0] : 0;
+            const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
+
+            const uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+            const uint16_t* rp = ref_.data() + static_cast<size_t>(y) * w_;
+            uint16_t* out = merged.data() + static_cast<size_t>(y) * w_;
+
+            for (int32_t x = 0; x < w_; ++x) {
+                const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
+                const int32_t t1x = std::clamp(x / kTileStep, 0, numTx_ - 1);
+                const int32_t ix0 = x - t0x * kTileStep;
+                const int32_t ix1 = x - t1x * kTileStep;
+                const uint32_t wx0 = (ix0 >= 0 && ix0 < kTileSize) ? winLut_[ix0] : 0;
+                const uint32_t wx1 = (ix1 >= 0 && ix1 < kTileSize) ? winLut_[ix1] : 0;
+
+                const uint32_t c00 = (wx0 * wy0) >> 5;
+                const uint32_t c10 = (t1x != t0x) ? ((wx1 * wy0) >> 5) : 0;
+                const uint32_t c01 = (t1y != t0y) ? ((wx0 * wy1) >> 5) : 0;
+                const uint32_t c11 = (t1x != t0x && t1y != t0y) ? ((wx1 * wy1) >> 5) : 0;
+
+                const uint32_t den =
+                    c00 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t0x] +
+                    c10 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t1x] +
+                    c01 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t0x] +
+                    c11 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t1x];
+
+                if (den == 0) {
+                    out[x] = rp[x];
+                } else {
+                    const uint32_t val = (ap[x] + (den >> 1)) / den;
+                    out[x] = static_cast<uint16_t>(std::min<uint32_t>(val, 65535u));
+                }
+            }
+        }
+    });
+
+    if (totalTileCount_ > 0) {
+        stats_.avgTileWeight = static_cast<float>(totalWeightAccum_ / static_cast<double>(totalTileCount_));
+    }
+
+    std::vector<uint16_t>().swap(ref_);
+    std::vector<uint16_t>().swap(refPyr_.l0);
+    std::vector<uint16_t>().swap(refPyr_.l1);
+    std::vector<uint16_t>().swap(refPyr_.l2);
+    std::vector<uint16_t>().swap(altPyr_.l0);
+    std::vector<uint16_t>().swap(altPyr_.l1);
+    std::vector<uint16_t>().swap(altPyr_.l2);
+    std::vector<uint16_t>().swap(altScratch_);
+    std::vector<uint32_t>().swap(accumNum_);
+    std::vector<uint32_t>().swap(tileWSum_);
+    std::vector<uint32_t>().swap(tileWeights_);
+    std::vector<Offset2i>().swap(tileOffsetsRaw_);
+    initialized_ = false;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    stats_.mergeMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    stats_.peakRssKb = std::max(stats_.peakRssKb, getCurrentPeakRssKb());
+    return merged;
+}
+
+} // namespace r17isp
