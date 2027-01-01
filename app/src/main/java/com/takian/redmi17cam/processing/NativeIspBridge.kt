@@ -22,7 +22,9 @@ object NativeIspBridge {
         pixelStrideBytes: Int,
         width: Int,
         height: Int,
-    ): Float = nativeComputeSharpness(rawDirect, rowStrideBytes, pixelStrideBytes, width, height)
+        hasFace: Boolean = false,
+        faceRect: FloatArray? = null,
+    ): Float = nativeComputeSharpness(rawDirect, rowStrideBytes, pixelStrideBytes, width, height, hasFace, faceRect)
 
     fun fillArgbBitmap(
         rgbDirect: ByteBuffer,
@@ -131,6 +133,8 @@ object NativeIspBridge {
         pixelStrideBytes: Int,
         width: Int,
         height: Int,
+        hasFace: Boolean,
+        faceRectArr: FloatArray?,
     ): Float
 
     private external fun nativeFillArgbBitmap(

@@ -1335,6 +1335,70 @@ void testMovingHandGhostRejection() {
     CHECK(meanCenter <= 210.0, "moving hand ghosted into dark reference region!");
 }
 
+void testFlickerGainNormalizationMerge() {
+    std::printf("Running testFlickerGainNormalizationMerge...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 400;
+
+    // Frame 0 at normal brightness; frames 1..3 have +10% LED flicker brightness shift.
+    std::mt19937 rng(2027);
+    std::normal_distribution<float> n(0.f, 18.f);
+    auto makeFrame = [&](float mul) {
+        std::vector<uint16_t> img(static_cast<size_t>(w) * h);
+        for (auto& px : img) {
+            const float val = 64.f + 400.f * mul + n(rng);
+            px = static_cast<uint16_t>(std::clamp(std::lround(val), 0L, 1023L));
+        }
+        return img;
+    };
+    const auto ref = makeFrame(1.0f);
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::HDR_PLUS, ColorProfile::SIGNATURE),
+          "flicker init failed");
+    for (int i = 0; i < 3; ++i) {
+        const auto alt = makeFrame(1.10f); // +10% 50 Hz flicker
+        CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2),
+              "flicker accumulate failed");
+    }
+    const auto merged = merger.finalize();
+    const auto& st = merger.stats();
+    std::printf("  Flicker +10%% burst: accepted=%d rejected=%d avgW=%.2f\n",
+                st.framesAccepted, st.framesRejected, st.avgTileWeight);
+    CHECK(st.framesAccepted == 4 && st.framesRejected == 0,
+          "expected flicker gain normalization to accept all 4 frames!");
+    CHECK(merged.size() == static_cast<size_t>(w) * h, "merged size mismatch");
+}
+
+void testFaceWeightedSharpnessSelector() {
+    std::printf("Running testFaceWeightedSharpnessSelector...\n");
+    constexpr int w = 256, h = 256;
+    // Frame A: sharp face in center [0.35..0.65], smooth background.
+    std::vector<uint16_t> sharpFace(static_cast<size_t>(w) * h, 400);
+    // Frame B: blurry face in center, ultra-sharp checkerboard background!
+    std::vector<uint16_t> sharpBg(static_cast<size_t>(w) * h, 400);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const bool inFace = (x >= 90 && x <= 166 && y >= 90 && y <= 166);
+            if (inFace) {
+                sharpFace[static_cast<size_t>(y) * w + x] = (((x / 2) ^ (y / 2)) & 1) ? 750 : 200;
+            } else {
+                sharpBg[static_cast<size_t>(y) * w + x] = (((x / 2) ^ (y / 2)) & 1) ? 850 : 120;
+            }
+        }
+    }
+    const float sA = computeRawSharpness(reinterpret_cast<const uint8_t*>(sharpFace.data()), w * 2, 2, w, h,
+                                         true, 0.35f, 0.35f, 0.65f, 0.65f);
+    const float sB = computeRawSharpness(reinterpret_cast<const uint8_t*>(sharpBg.data()), w * 2, 2, w, h,
+                                         true, 0.35f, 0.35f, 0.65f, 0.65f);
+    std::printf("  Face-weighted sharpness: sharpFace=%.1f vs sharpBgBlurryFace=%.1f\n", sA, sB);
+    CHECK(sA > sB * 5.0f, "face-weighted sharpness should strongly prefer sharp face over sharp background");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1369,6 +1433,8 @@ int main(int argc, char** argv) {
     testMandatoryHighlightGuardBothLenses();
     testWhiteCapOverheadHighlightNoPurple();
     testMovingHandGhostRejection();
+    testFlickerGainNormalizationMerge();
+    testFaceWeightedSharpnessSelector();
     if (runBench) {
         bench4kMemory();
     }

@@ -121,10 +121,16 @@ private:
 int64_t getCurrentPeakRssKb();
 
 // Fast strided Laplacian variance sharpness score directly on a RAW_SENSOR buffer (zero alloc).
+// When hasFace is true, scores inside the detected face rect so lucky-frame selection prioritizes sharp eyes/face.
 float computeRawSharpness(const uint8_t* rawBytes,
                           int32_t rowStrideBytes,
                           int32_t pixelStrideBytes,
                           int32_t width,
-                          int32_t height);
+                          int32_t height,
+                          bool hasFace = false,
+                          float fx0 = 0.f,
+                          float fy0 = 0.f,
+                          float fx1 = 0.f,
+                          float fy1 = 0.f);
 
 } // namespace r17isp

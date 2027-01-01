@@ -399,13 +399,27 @@ float computeRawSharpness(const uint8_t* rawBytes,
                           int32_t rowStrideBytes,
                           int32_t pixelStrideBytes,
                           int32_t width,
-                          int32_t height) {
+                          int32_t height,
+                          bool hasFace,
+                          float fx0,
+                          float fy0,
+                          float fx1,
+                          float fy1) {
     if (!rawBytes || width < 32 || height < 32 || pixelStrideBytes < 2) return 0.f;
-    // Sample central 60% where subjects/focus usually sit; step by 4 even pixels to stay same-color Bayer.
-    const int32_t x0 = (width / 5) & ~1;
-    const int32_t x1 = (width - width / 5) & ~1;
-    const int32_t y0 = (height / 5) & ~1;
-    const int32_t y1 = (height - height / 5) & ~1;
+    // Prefer detected face rect when valid (prioritizes sharp eyes/face over sharp background curtains);
+    // otherwise sample the central 50% where subjects/focus usually sit.
+    int32_t x0, x1, y0, y1;
+    if (hasFace && (fx1 - fx0) > 0.04f && (fy1 - fy0) > 0.04f) {
+        x0 = std::clamp(static_cast<int32_t>(std::floor(fx0 * width)), 2, width - 16) & ~1;
+        x1 = std::clamp(static_cast<int32_t>(std::ceil(fx1 * width)), x0 + 14, width - 2) & ~1;
+        y0 = std::clamp(static_cast<int32_t>(std::floor(fy0 * height)), 2, height - 16) & ~1;
+        y1 = std::clamp(static_cast<int32_t>(std::ceil(fy1 * height)), y0 + 14, height - 2) & ~1;
+    } else {
+        x0 = (width / 4) & ~1;
+        x1 = (width - width / 4) & ~1;
+        y0 = (height / 4) & ~1;
+        y1 = (height - height / 4) & ~1;
+    }
 
     auto readPx = [&](int32_t x, int32_t y) -> float {
         uint16_t v = 0;
@@ -772,6 +786,53 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
     } else {
         unpackFrame(rawBytes, rowStrideBytes, pixelStrideBytes, altScratch_);
         altPtr = altScratch_.data();
+    }
+
+    // Fast scalar gain/flicker normalization: keeps minor 50 Hz LED flicker or AE settle (+/-15%)
+    // from tripping Wiener/ghost rejection and losing multi-frame noise reduction.
+    {
+        const float bl = meta_.blackLevel[0];
+        const float span = std::max(1.f, meta_.whiteLevel - bl);
+        const float lo = bl + 0.08f * span;
+        const float hi = bl + 0.82f * span;
+        double refSum = 0.0, altSum = 0.0;
+        int64_t cnt = 0;
+        for (int32_t y = 8; y < h_ - 8; y += 16) {
+            const uint16_t* rr = ref_.data() + static_cast<size_t>(y) * w_;
+            const uint16_t* ar = altPtr + static_cast<size_t>(y) * w_;
+            for (int32_t x = 8; x < w_ - 8; x += 16) {
+                const float rv = static_cast<float>(rr[x]);
+                const float av = static_cast<float>(ar[x]);
+                if (rv > lo && rv < hi && av > lo && av < hi) {
+                    refSum += (rv - bl);
+                    altSum += (av - bl);
+                    ++cnt;
+                }
+            }
+        }
+        if (cnt >= 64 && altSum > 100.0) {
+            const float gainScale = std::clamp(static_cast<float>(refSum / altSum), 0.85f, 1.15f);
+            if (std::abs(gainScale - 1.0f) > 0.02f) {
+                const size_t nPx = static_cast<size_t>(w_) * h_;
+                if (altPtr != altScratch_.data()) {
+                    altScratch_.resize(nPx);
+                }
+                const float maxVal = meta_.whiteLevel;
+                parallelForRows(0, h_, numThreads_, [&](int32_t y0, int32_t y1) {
+                    for (int32_t y = y0; y < y1; ++y) {
+                        const uint16_t* srcRow = altPtr + static_cast<size_t>(y) * w_;
+                        uint16_t* dstRow = altScratch_.data() + static_cast<size_t>(y) * w_;
+                        for (int32_t x = 0; x < w_; ++x) {
+                            const int siteIdx = ((y & 1) << 1) | (x & 1);
+                            const float bSite = meta_.blackLevel[siteIdx];
+                            const float norm = std::max(0.f, static_cast<float>(srcRow[x]) - bSite) * gainScale + bSite;
+                            dstRow[x] = static_cast<uint16_t>(std::clamp(std::lround(norm), 0L, static_cast<long>(maxVal)));
+                        }
+                    }
+                });
+                altPtr = altScratch_.data();
+            }
+        }
     }
 
     buildPyramid(altPtr, altPyr_);

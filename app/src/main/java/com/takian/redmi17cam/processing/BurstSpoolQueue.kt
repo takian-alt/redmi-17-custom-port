@@ -3,6 +3,8 @@ package com.takian.redmi17cam.processing
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import android.hardware.camera2.TotalCaptureResult
+import com.takian.redmi17cam.camera.CameraCharacteristicsHelper
 import com.takian.redmi17cam.camera.CameraDeviceProfile
 import com.takian.redmi17cam.camera.CaptureMode
 import com.takian.redmi17cam.camera.ColorProfile
@@ -24,6 +26,8 @@ data class SpooledFrame(
     val rowStride: Int,
     val pixelStride: Int,
     val byteSize: Int,
+    val timestampNs: Long = 0L,
+    val captureResult: TotalCaptureResult? = null,
 )
 
 data class SpooledBurstJob(
@@ -160,13 +164,13 @@ object BurstSpoolQueue {
             val maxBytes = job.frames.maxOf { it.byteSize }
             val bufA = ByteBuffer.allocateDirect(maxBytes)
 
-            val meta = job.meta
+            var meta = job.meta
             val mode = job.captureMode
             val colorProfile = job.colorProfile
             val width = job.cameraProfile.rawSize.width
             val height = job.cameraProfile.rawSize.height
 
-            // Lucky-Frame Reference Selection: score EVERY burst frame by Laplacian variance and pick the sharpest!
+            // Lucky-Frame Reference Selection: score EVERY burst frame by face/center-weighted Laplacian variance.
             var refIdx = 0
             var bestSharp = -1f
             val scores = FloatArray(job.frames.size)
@@ -174,16 +178,37 @@ object BurstSpoolQueue {
                 val fi = job.frames[i]
                 if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
                 bufA.rewind()
-                val s = NativeIspBridge.computeSharpness(bufA, fi.rowStride, fi.pixelStride, width, height)
+                val s = NativeIspBridge.computeSharpness(
+                    rawDirect = bufA,
+                    rowStrideBytes = fi.rowStride,
+                    pixelStrideBytes = fi.pixelStride,
+                    width = width,
+                    height = height,
+                    hasFace = meta.hasFace,
+                    faceRect = meta.faceRect,
+                )
                 scores[i] = s
                 if (s > bestSharp) {
                     bestSharp = s
                     refIdx = i
                 }
             }
-            Log.i(TAG, "Job ${job.id}: lucky ref=$refIdx/${job.frames.size} (sharp=%.1f)".format(bestSharp))
+            Log.i(TAG, "Job ${job.id}: lucky ref=$refIdx/${job.frames.size} (sharp=%.1f, face=${meta.hasFace})".format(bestSharp))
 
             val fRef = job.frames[refIdx]
+            // Match exact CaptureResult metadata to the chosen lucky reference frame when available!
+            fRef.captureResult?.let { refResult ->
+                meta = CameraCharacteristicsHelper.buildFrameMeta(
+                    profile = job.cameraProfile,
+                    result = refResult,
+                    deviceRotationDeg = meta.rotationDeg,
+                    useGpuFinish = meta.useGpuFinish,
+                    autoLighting = meta.autoLighting,
+                    highlightGuard = meta.highlightGuard,
+                    detailPreset = meta.detailPreset,
+                    zoomRatio = meta.zoomRatio,
+                ).copy(rotationDeg = meta.rotationDeg)
+            }
             if (!readFileIntoBuffer(fRef.file, bufA, fRef.byteSize)) {
                 _state.update { it.copy(lastError = "Failed to read spooled reference frame.") }
                 return

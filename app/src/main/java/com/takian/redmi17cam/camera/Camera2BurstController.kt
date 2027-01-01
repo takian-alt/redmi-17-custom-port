@@ -589,8 +589,15 @@ class Camera2BurstController(
     private fun finalizeBurstDispatch() {
         val profile = activeProfile ?: return
         val dir = activeBurstDir ?: return
-        val frames = ArrayList(activeBurstFrames)
-        val chosenResult = bestBurstResult ?: burstResultsByTimestamp.values.firstOrNull() ?: latestPreviewResult
+        // Backfill per-frame TotalCaptureResult by exact SENSOR_TIMESTAMP so lucky-frame metadata matches!
+        val frames = activeBurstFrames.map { f ->
+            val matched = burstResultsByTimestamp[f.timestampNs] ?: f.captureResult
+            if (matched !== f.captureResult) f.copy(captureResult = matched) else f
+        }
+        val chosenResult = frames.firstOrNull { it.captureResult != null }?.captureResult
+            ?: bestBurstResult
+            ?: burstResultsByTimestamp.values.firstOrNull()
+            ?: latestPreviewResult
         val finishedMeta = CameraCharacteristicsHelper.buildFrameMeta(
             profile = profile,
             result = chosenResult,
@@ -658,19 +665,24 @@ class Camera2BurstController(
                 false
             }
 
+            val ts = image.timestamp
+            val matchedResult = burstResultsByTimestamp[ts]
+            if (matchedResult != null) {
+                bestBurstResult = bestBurstResult ?: matchedResult
+            }
+
             if (writtenOk) {
                 activeBurstFrames += SpooledFrame(
                     file = outFile,
                     rowStride = plane.rowStride,
                     pixelStride = plane.pixelStride,
                     byteSize = byteSize,
+                    timestampNs = ts,
+                    captureResult = matchedResult,
                 )
             } else {
                 activeBurstFailedCount += 1
             }
-
-            val ts = image.timestamp
-            burstResultsByTimestamp[ts]?.let { bestBurstResult = bestBurstResult ?: it }
 
             activeBurstReceived += if (writtenOk) 1 else 0
             listener.onBurstProgress(activeBurstReceived, activeBurstExpected)

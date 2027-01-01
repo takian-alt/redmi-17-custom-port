@@ -43,11 +43,19 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeComputeSharpness(
     jint rowStrideBytes,
     jint pixelStrideBytes,
     jint width,
-    jint height) {
+    jint height,
+    jboolean hasFace,
+    jfloatArray faceRectArr) {
     if (!rawBuffer) return 0.f;
     auto* rawPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer));
     if (!rawPtr) return 0.f;
-    return r17isp::computeRawSharpness(rawPtr, rowStrideBytes, pixelStrideBytes, width, height);
+    float fr[4] = {0.f, 0.f, 0.f, 0.f};
+    const bool useFace = (hasFace == JNI_TRUE) && faceRectArr && env->GetArrayLength(faceRectArr) >= 4;
+    if (useFace) {
+        env->GetFloatArrayRegion(faceRectArr, 0, 4, fr);
+    }
+    return r17isp::computeRawSharpness(rawPtr, rowStrideBytes, pixelStrideBytes, width, height,
+                                       useFace, fr[0], fr[1], fr[2], fr[3]);
 }
 
 JNIEXPORT jboolean JNICALL
