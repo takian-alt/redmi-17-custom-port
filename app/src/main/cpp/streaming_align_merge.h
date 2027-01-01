@@ -120,4 +120,11 @@ private:
 
 int64_t getCurrentPeakRssKb();
 
+// Fast strided Laplacian variance sharpness score directly on a RAW_SENSOR buffer (zero alloc).
+float computeRawSharpness(const uint8_t* rawBytes,
+                          int32_t rowStrideBytes,
+                          int32_t pixelStrideBytes,
+                          int32_t width,
+                          int32_t height);
+
 } // namespace r17isp

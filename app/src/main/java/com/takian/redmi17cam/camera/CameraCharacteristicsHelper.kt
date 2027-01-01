@@ -72,6 +72,12 @@ object CameraCharacteristicsHelper {
                 ?: IntArray(0)
             val supportsLscMap = lscModes.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
 
+            val supportsZsl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (
+                chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING) == true ||
+                    chars.keys.any { it.name == "com.mediatek.control.capture.available.zsl.modes" }
+                )
+
             val blackPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
             val staticBlack = FloatArray(4) { 64f }
             if (blackPattern != null) {
@@ -103,6 +109,7 @@ object CameraCharacteristicsHelper {
                 hasAutoFocus = hasAutoFocus,
                 hasMacroFocus = hasMacroFocus,
                 supportsLscMap = supportsLscMap,
+                supportsZsl = supportsZsl,
                 maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
                 maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
                 aeCompRange = aeCompRange,
@@ -220,6 +227,8 @@ object CameraCharacteristicsHelper {
     ): FloatArray {
         val fm1 = colorTransformToFloatArray(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
         val fm2 = colorTransformToFloatArray(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
+        val ct1 = colorTransformToFloatArray(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
+        val ct2 = colorTransformToFloatArray(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))
         val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)?.toInt() ?: 0
         val ill2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 0
 
@@ -227,9 +236,7 @@ object CameraCharacteristicsHelper {
             val fm = if (fm2 != null && ill1 != 0 && ill2 != 0 && ill1 != ill2) {
                 val cct1 = illuminantToCct(ill1)
                 val cct2 = illuminantToCct(ill2)
-                // Estimate current scene CCT heuristically from R/B white-balance gain ratio.
-                val estCct = (2800f + (wbGains[0] / wbGains[3].coerceAtLeast(0.2f)) * 2200f)
-                    .coerceIn(2400f, 7500f)
+                val estCct = solveCctMcCamy(wbGains, ct1, ct2, cct1, cct2)
                 val m1 = 1_000_000f / cct1
                 val m2 = 1_000_000f / cct2
                 val m = 1_000_000f / estCct
@@ -245,6 +252,60 @@ object CameraCharacteristicsHelper {
         }
 
         return extractCcmFallback(result?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM))
+    }
+
+    // DNG spec iterative McCamy CCT solver from camera neutral [1/wbR, 1, 1/wbB].
+    private fun solveCctMcCamy(
+        wbGains: FloatArray,
+        ct1: FloatArray?,
+        ct2: FloatArray?,
+        cct1: Float,
+        cct2: Float,
+    ): Float {
+        if (ct1 == null || ct2 == null) {
+            return (2600f + (wbGains[3] / wbGains[0].coerceAtLeast(0.2f)) * 2200f).coerceIn(2400f, 7500f)
+        }
+        val neutR = 1f / wbGains[0].coerceAtLeast(0.2f)
+        val neutG = 1f / (((wbGains[1] + wbGains[2]) * 0.5f).coerceAtLeast(0.2f))
+        val neutB = 1f / wbGains[3].coerceAtLeast(0.2f)
+        val m1 = 1_000_000f / cct1
+        val m2 = 1_000_000f / cct2
+
+        var cct = 4800f
+        repeat(4) {
+            val m = 1_000_000f / cct.coerceIn(2000f, 10000f)
+            val t = ((m - m1) / (m2 - m1)).coerceIn(0f, 1f)
+            val ct = FloatArray(9) { i -> ct1[i] * (1f - t) + ct2[i] * t }
+            val xyzToCam = invert3x3(ct) ?: return cct
+            val x = xyzToCam[0] * neutR + xyzToCam[1] * neutG + xyzToCam[2] * neutB
+            val y = xyzToCam[3] * neutR + xyzToCam[4] * neutG + xyzToCam[5] * neutB
+            val z = xyzToCam[6] * neutR + xyzToCam[7] * neutG + xyzToCam[8] * neutB
+            val s = x + y + z
+            if (!s.isFinite() || s <= 1e-5f) return cct
+            val cx = x / s
+            val cy = y / s
+            val denom = 0.1858f - cy
+            if (abs(denom) < 1e-4f) return cct
+            val n = (cx - 0.3320f) / denom
+            val next = 449f * n * n * n + 3525f * n * n - 6823.3f * n + 5520.33f
+            if (!next.isFinite()) return cct
+            cct = next.coerceIn(2300f, 8000f)
+        }
+        return cct
+    }
+
+    private fun invert3x3(m: FloatArray): FloatArray? {
+        val a = m[0]; val b = m[1]; val c = m[2]
+        val d = m[3]; val e = m[4]; val f = m[5]
+        val g = m[6]; val h = m[7]; val k = m[8]
+        val det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g)
+        if (!det.isFinite() || abs(det) < 1e-6f) return null
+        val inv = 1f / det
+        return floatArrayOf(
+            (e * k - f * h) * inv, (c * h - b * k) * inv, (b * f - c * e) * inv,
+            (f * g - d * k) * inv, (a * k - c * g) * inv, (c * d - a * f) * inv,
+            (d * h - e * g) * inv, (b * g - a * h) * inv, (a * e - b * d) * inv,
+        )
     }
 
     private fun isSaneCcm(m: FloatArray): Boolean {

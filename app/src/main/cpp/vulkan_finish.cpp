@@ -9,7 +9,7 @@ struct VulkanYuvBackend::Impl {};
 VulkanYuvBackend::VulkanYuvBackend() : impl_(nullptr), ready_(false) {}
 VulkanYuvBackend::~VulkanYuvBackend() = default;
 
-bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float) {
+bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float, float) {
     return false;
 }
 
@@ -525,7 +525,8 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
                                     int32_t bufH,
                                     int32_t chromaPasses,
                                     float chromaSigma,
-                                    float lumaStrength) {
+                                    float lumaStrength,
+                                    float atrousLumaScale) {
     if (!ready_ || !impl_ || !yuvInOut || !sigmaYMap || w <= 0 || bufH <= 0 || chromaPasses <= 0) {
         return false;
     }
@@ -575,15 +576,20 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
                 0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
 
+        // Multi-scale À-Trous schedule (identical to CPU fallback):
+        //   pass 0: radius=2, step=1 (dense 5x5)    -> fine luma + chroma
+        //   pass 1: radius=4, step=2 (9x9 À-Trous)  -> medium-frequency shadow mottle luma + chroma
+        //   pass 2: radius=6, step=3 (13x13 À-Trous)-> wide chroma cleanup (Night / Front)
+        const int32_t step = pass + 1;
         PushParams pc{};
         pc.width = w;
         pc.height = bufH;
-        pc.radius = (pass == 0) ? 2 : 3;
-        pc.stepSize = (pass == 0) ? 1 : 2;
+        pc.radius = step * 2;
+        pc.stepSize = step;
         pc.invChromaSigma2 = invChromaSigma2;
-        pc.lumaStrength = lumaStrength;
-        // Dense 5x5 luma denoise runs on pass 0 (radius=2, step=1) to preserve fine edges.
-        pc.doLuma = (pass == 0 && lumaStrength > 0.01f) ? 1 : 0;
+        pc.lumaStrength = (pass == 0) ? lumaStrength : (lumaStrength * atrousLumaScale);
+        pc.doLuma = ((pass == 0 && lumaStrength > 0.01f) ||
+                     (pass == 1 && lumaStrength * atrousLumaScale > 0.01f)) ? 1 : 0;
 
         impl_->pfnCmdBindDescriptorSets(
             impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,

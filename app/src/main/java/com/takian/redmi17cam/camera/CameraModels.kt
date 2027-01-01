@@ -16,7 +16,7 @@ enum class ColorProfile(val id: Int, val label: String) {
 
 enum class CaptureMode(val id: Int, val label: String, val defaultBackFrames: Int, val defaultFrontFrames: Int) {
     HDR_PLUS(0, "HDR+", 6, 5),
-    NIGHT(1, "Night", 10, 8),
+    NIGHT(1, "Night", 8, 6), // 8/6 frames balance strong Wiener NR with snappy capture & zero HAL stall
 }
 
 enum class FlashMode(val label: String) {
@@ -43,6 +43,7 @@ data class CameraDeviceProfile(
     val hasAutoFocus: Boolean,
     val hasMacroFocus: Boolean,
     val supportsLscMap: Boolean,
+    val supportsZsl: Boolean,
     val maxAfRegions: Int,
     val maxAeRegions: Int,
     val aeCompRange: Range<Int>,
@@ -93,6 +94,7 @@ data class IspStats(
     val lscApplied: Boolean = false,
     val noiseProfileFromHal: Boolean = false,
     val usedVulkanGpu: Boolean = false,
+    val subpixelActive: Boolean = false,
 )
 
 data class CameraUiState(

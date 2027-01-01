@@ -8,16 +8,21 @@ import java.nio.ByteBuffer
 
 /**
  * Zero-copy JNI bridge into libredmi17isp.so.
- * Accepts direct ByteBuffers straight from Camera2 ImageReader planes so no 25 MiB
- * Java-heap copy ever happens during burst capture.
- *
- * v0.3.0: splits finalizeMerge() -> allocate outRgb -> runFinish() so alignment/merge
- * buffers are released BEFORE the 36 MiB RGB buffer is allocated.
+ * v0.4.0: adds computeSharpness() for OIS-free sharpest-frame reference selection
+ * and reports subpixelActive MFSR status.
  */
 object NativeIspBridge {
     init {
         System.loadLibrary("redmi17isp")
     }
+
+    fun computeSharpness(
+        rawDirect: ByteBuffer,
+        rowStrideBytes: Int,
+        pixelStrideBytes: Int,
+        width: Int,
+        height: Int,
+    ): Float = nativeComputeSharpness(rawDirect, rowStrideBytes, pixelStrideBytes, width, height)
 
     fun beginBurst(
         refRawDirect: ByteBuffer,
@@ -71,7 +76,7 @@ object NativeIspBridge {
         gainmapWidth: Int,
         gainmapHeight: Int,
     ): IspStats? {
-        val statsArr = DoubleArray(13)
+        val statsArr = DoubleArray(14)
         val ok = nativeRunFinish(
             finalizedHandle = finalizedHandle,
             colorProfile = profile.id,
@@ -96,6 +101,7 @@ object NativeIspBridge {
             lscApplied = statsArr[10] > 0.5,
             noiseProfileFromHal = statsArr[11] > 0.5,
             usedVulkanGpu = statsArr[12] > 0.5,
+            subpixelActive = statsArr[13] > 0.5,
         )
     }
 
@@ -106,6 +112,14 @@ object NativeIspBridge {
     fun abortFinish(finalizedHandle: Long) {
         if (finalizedHandle != 0L) nativeAbortFinish(finalizedHandle)
     }
+
+    private external fun nativeComputeSharpness(
+        rawBuffer: ByteBuffer,
+        rowStrideBytes: Int,
+        pixelStrideBytes: Int,
+        width: Int,
+        height: Int,
+    ): Float
 
     private external fun nativeBeginBurst(
         refRawBuffer: ByteBuffer,

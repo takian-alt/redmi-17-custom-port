@@ -834,6 +834,93 @@ void testSignatureHybridProfileOrdering() {
     CHECK(rbS > rbP && rbI > rbS, "expected Signature warmth to sit cleanly between Pixel and iPhone");
 }
 
+void testReadNoiseFloorWhenHalZero() {
+    std::printf("Running testReadNoiseFloorWhenHalZero...\n");
+    FrameMetadata meta;
+    meta.iso = 360;
+    meta.isFront = false;
+    meta.noise.fromHal = true;
+    for (int i = 0; i < 4; ++i) {
+        meta.noise.s[i] = 8.0345e-4f;
+        meta.noise.o[i] = 0.0f; // Real Redmi 17 MediaTek mt6768 HAL bug!
+    }
+    const NoiseModel fixed = effectiveNoiseModel(meta);
+    CHECK(fixed.fromHal, "expected fromHal flag preserved");
+    CHECK(fixed.o[0] > 1e-4f && fixed.o[3] > 1e-4f, "expected read-noise floor injected when HAL O == 0");
+
+    // Smaller front camera should get slightly stronger read-noise floor.
+    meta.isFront = true;
+    const NoiseModel fixedFront = effectiveNoiseModel(meta);
+    std::printf("  HAL O=0.0 fixed -> back O=%.6f, front O=%.6f\n", fixed.o[0], fixedFront.o[0]);
+    CHECK(fixedFront.o[0] > fixed.o[0], "expected stronger read-noise floor for smaller front sensor");
+}
+
+void testSharpnessSelector() {
+    std::printf("Running testSharpnessSelector...\n");
+    constexpr int w = 256, h = 256;
+    std::vector<uint16_t> sharp(static_cast<size_t>(w) * h);
+    std::vector<uint16_t> blurry(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint16_t v = (((x / 4) ^ (y / 4)) & 1) ? 750 : 200;
+            sharp[static_cast<size_t>(y) * w + x] = v;
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.f; int cnt = 0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    acc += sharp[static_cast<size_t>(std::clamp(y + dy, 0, h - 1)) * w + std::clamp(x + dx, 0, w - 1)];
+                    ++cnt;
+                }
+            }
+            blurry[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(acc / cnt);
+        }
+    }
+    const float sSharp = computeRawSharpness(reinterpret_cast<const uint8_t*>(sharp.data()), w * 2, 2, w, h);
+    const float sBlur = computeRawSharpness(reinterpret_cast<const uint8_t*>(blurry.data()), w * 2, 2, w, h);
+    std::printf("  Sharpness score: sharp=%.1f vs blurry=%.1f (%.1fx)\n", sSharp, sBlur, sSharp / std::max(1.f, sBlur));
+    CHECK(sSharp > sBlur * 3.0f, "computeRawSharpness failed to distinguish sharp vs blurry frames");
+}
+
+void testNightLiftAndShadowDesat() {
+    std::printf("Running testNightLiftAndShadowDesat...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.3f; meta.wbGains[1] = 1.0f; meta.wbGains[2] = 1.0f; meta.wbGains[3] = 1.9f;
+    meta.iso = 3200;
+    meta.noise.fromHal = true;
+    for (int i = 0; i < 4; ++i) { meta.noise.s[i] = 0.006f; meta.noise.o[i] = 0.0f; } // Simulate mt6768 O=0
+
+    // Pitch-dark indoor Night frame (luma ~ 0.015..0.045) with noisy purple tint in raw.
+    std::mt19937 rng(321);
+    std::normal_distribution<float> n(0.f, 0.010f);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float base = (x < w / 2) ? 0.020f : 0.045f;
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + (base + n(rng)) * 959.f), 0L, 1023L));
+        }
+    }
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::NIGHT,
+                       rgb.data(), nullptr, 0, 0, st), "Night finish failed");
+    double sumY = 0.0;
+    for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+        sumY += 0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2];
+    }
+    const double meanY = sumY / (static_cast<size_t>(w) * h);
+    std::printf("  Pitch-dark Night lifted to meanY=%.1f (v0.3 was ~19.7!)\n", meanY);
+    CHECK(meanY >= 45.0, "expected v0.4 Night mode to lift pitch-dark scene >= 45 LSB");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -856,6 +943,9 @@ int main(int argc, char** argv) {
     testFlatWallLumaDenoise();
     testLut3dIdentityAndTransform();
     testSignatureHybridProfileOrdering();
+    testReadNoiseFloorWhenHalZero();
+    testSharpnessSelector();
+    testNightLiftAndShadowDesat();
     if (runBench) {
         bench4kMemory();
     }

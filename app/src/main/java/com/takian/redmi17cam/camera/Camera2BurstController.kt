@@ -29,12 +29,14 @@ import kotlin.math.roundToInt
 
 /**
  * Dedicated Camera2 LEVEL_3 controller for Redmi 17 (RGGB back / BGGR front).
- * Streams each incoming RAW_SENSOR Image straight into libredmi17isp.so and closes it
- * immediately so RAM stays strictly bounded on 4 GB devices.
  *
- * v0.3.0: requests STATISTICS_LENS_SHADING_MAP_MODE_ON and pairs burst frame 0 with its
- * actual SENSOR_TIMESTAMP-matched TotalCaptureResult (<= 250 ms wait) so Night mode ISO,
- * LSC, and SENSOR_NOISE_PROFILE are accurate for the burst rather than stale preview state.
+ * v0.4.0 flagship upgrades:
+ *  - Fixes the "Aligning 8/10" hang: tracks failed HAL frames + 2.5s watchdog that auto-finalizes
+ *    the burst with the good frames already received instead of blocking forever.
+ *  - OIS-free sharpest-frame reference selection: compares frame 0 vs frame 1 Laplacian variance
+ *    and picks the sharper frame as the HDR+ reference before freeing the temporary buffer.
+ *  - Calibrated Night exposure: up to 1/8s (back) / 1/10s (front) with full ISO 4000/4800 headroom.
+ *  - ZSL (CONTROL_ENABLE_ZSL) on HDR+ bursts when supported.
  */
 class Camera2BurstController(
     context: Context,
@@ -81,15 +83,20 @@ class Camera2BurstController(
     private var activeBurstRotationDeg: Int = 0
     private var activeBurstExpected: Int = 0
     private var activeBurstReceived: Int = 0
+    private var activeBurstFailedCount: Int = 0
     private var burstInProgress: Boolean = false
 
-    // Timestamp-paired frame-0 result waiting (<= 250 ms).
+    // Watchdog prevents hanging forever if MediaTek HAL drops burst frames under backpressure.
+    private var burstWatchdog: Runnable? = null
+
+    // Sharpest-frame reference selection (buffers frame 0 briefly to compare against frame 1).
     private val burstResultsByTimestamp = HashMap<Long, TotalCaptureResult>()
     private var pendingRefBuf: ByteBuffer? = null
     private var pendingRefTs: Long = -1L
     private var pendingRefRowStride: Int = 0
     private var pendingRefPixelStride: Int = 0
-    private var pendingRefTimeout: Runnable? = null
+    private var pendingRefSharpness: Float = 0f
+    private var pendingRefResult: TotalCaptureResult? = null
 
     fun currentProfile(): CameraDeviceProfile? = activeProfile
 
@@ -134,12 +141,12 @@ class Camera2BurstController(
         surfaceTexture.setDefaultBufferSize(profile.previewSize.width, profile.previewSize.height)
         previewSurface = Surface(surfaceTexture)
 
-        // Small maxImages = 3 keeps RAW ImageReader memory strictly bounded on 4 GB RAM.
+        // maxImages = 4 gives slightly more headroom against MediaTek HAL frame drops while staying bounded.
         rawImageReader = ImageReader.newInstance(
             profile.rawSize.width,
             profile.rawSize.height,
             ImageFormat.RAW_SENSOR,
-            3
+            4
         ).apply {
             setOnImageAvailableListener(::onRawImageAvailable, handler)
         }
@@ -284,6 +291,33 @@ class Camera2BurstController(
         }
     }
 
+    private fun resetWatchdog() {
+        val handler = backgroundHandler ?: return
+        burstWatchdog?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!burstInProgress) return@Runnable
+            if (activeBurstHandle == 0L && pendingRefBuf != null) {
+                Log.w(TAG, "Burst watchdog fired while waiting on frame 1; starting with frame 0")
+                startBurstWithSinglePendingRef()
+            }
+            if (activeBurstHandle != 0L && activeBurstReceived >= 1) {
+                Log.w(TAG, "Burst watchdog finalizing early with $activeBurstReceived/$activeBurstExpected frames (failed=$activeBurstFailedCount)")
+                finalizeBurstDispatch()
+            } else {
+                Log.w(TAG, "Burst watchdog aborting (no frames received)")
+                abortActiveBurst()
+                listener.onBurstError("Burst capture timed out. Please try again.")
+            }
+        }
+        burstWatchdog = r
+        handler.postDelayed(r, BURST_WATCHDOG_MS)
+    }
+
+    private fun cancelWatchdog() {
+        burstWatchdog?.let { backgroundHandler?.removeCallbacks(it) }
+        burstWatchdog = null
+    }
+
     fun captureBurst(
         mode: CaptureMode,
         colorProfile: ColorProfile,
@@ -316,6 +350,7 @@ class Camera2BurstController(
             activeBurstRotationDeg = deviceRotationDeg
             activeBurstExpected = numFrames
             activeBurstReceived = 0
+            activeBurstFailedCount = 0
             activeBurstMeta = CameraCharacteristicsHelper.buildFrameMeta(
                 profile = profile,
                 result = latestPreviewResult,
@@ -324,6 +359,7 @@ class Camera2BurstController(
             )
             burstInProgress = true
             listener.onBurstProgress(0, numFrames)
+            resetWatchdog()
 
             try {
                 val requests = ArrayList<CaptureRequest>(numFrames)
@@ -333,6 +369,10 @@ class Camera2BurstController(
                         applyBaseControls(this, profile, isBurst = true, targetMode = mode)
                         set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                         set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                        // Enable ZSL on HDR+ bursts when supported (leaves manual Night mode untouched).
+                        if (mode == CaptureMode.HDR_PLUS && profile.supportsZsl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
+                        }
                     }.build()
                     requests += req
                 }
@@ -348,8 +388,7 @@ class Camera2BurstController(
                             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
                             if (ts != null) {
                                 if (pendingRefBuf != null && ts == pendingRefTs) {
-                                    // Exact timestamp match arrived! Start burst with real frame-0 metadata.
-                                    flushPendingRefWithResult(result)
+                                    pendingRefResult = result
                                 } else if (activeBurstHandle == 0L) {
                                     burstResultsByTimestamp[ts] = result
                                 }
@@ -370,6 +409,9 @@ class Camera2BurstController(
                             failure: CaptureFailure,
                         ) {
                             Log.w(TAG, "Burst frame capture failed: reason=${failure.reason}")
+                            if (!burstInProgress) return
+                            activeBurstFailedCount += 1
+                            checkBurstCompletion()
                         }
                     },
                     handler
@@ -383,25 +425,26 @@ class Camera2BurstController(
     }
 
     private fun clearPendingRef() {
-        pendingRefTimeout?.let { backgroundHandler?.removeCallbacks(it) }
-        pendingRefTimeout = null
         pendingRefBuf = null
         pendingRefTs = -1L
         pendingRefRowStride = 0
         pendingRefPixelStride = 0
+        pendingRefSharpness = 0f
+        pendingRefResult = null
     }
 
-    private fun flushPendingRefWithResult(matchedResult: TotalCaptureResult?) {
+    private fun startBurstWithSinglePendingRef() {
         val refBuf = pendingRefBuf ?: return
         val rowStride = pendingRefRowStride
         val pixelStride = pendingRefPixelStride
+        val chosenResult = pendingRefResult ?: burstResultsByTimestamp.values.firstOrNull() ?: latestPreviewResult
         val profile = activeProfile ?: run {
             clearPendingRef()
             return
         }
         clearPendingRef()
+        burstResultsByTimestamp.clear()
 
-        val chosenResult = matchedResult ?: burstResultsByTimestamp.values.firstOrNull() ?: latestPreviewResult
         val meta = CameraCharacteristicsHelper.buildFrameMeta(
             profile = profile,
             result = chosenResult,
@@ -409,8 +452,6 @@ class Camera2BurstController(
             useGpuFinish = activeBurstUseGpu,
         )
         activeBurstMeta = meta
-        burstResultsByTimestamp.clear()
-
         refBuf.rewind()
         val handle = NativeIspBridge.beginBurst(
             refRawDirect = refBuf,
@@ -430,6 +471,41 @@ class Camera2BurstController(
         listener.onBurstProgress(activeBurstReceived, activeBurstExpected)
     }
 
+    private fun checkBurstCompletion() {
+        if (!burstInProgress) return
+        if (activeBurstReceived + activeBurstFailedCount >= activeBurstExpected) {
+            if (activeBurstHandle == 0L && pendingRefBuf != null) {
+                startBurstWithSinglePendingRef()
+            }
+            if (activeBurstHandle != 0L && activeBurstReceived >= 1) {
+                finalizeBurstDispatch()
+            } else {
+                abortActiveBurst()
+                listener.onBurstError("All burst frames failed to capture.")
+            }
+        }
+    }
+
+    private fun finalizeBurstDispatch() {
+        val profile = activeProfile ?: return
+        val handle = activeBurstHandle
+        val finishedMeta = activeBurstMeta ?: return
+        val finishedMode = activeBurstMode
+        val finishedColor = activeBurstColorProfile
+        cancelWatchdog()
+        clearPendingRef()
+        burstResultsByTimestamp.clear()
+        activeBurstHandle = 0L
+        burstInProgress = false
+        listener.onBurstReadyForFinish(
+            handle = handle,
+            meta = finishedMeta,
+            cameraProfile = profile,
+            colorProfile = finishedColor,
+            captureMode = finishedMode,
+        )
+    }
+
     private fun onRawImageAvailable(reader: ImageReader) {
         val image: Image = try {
             reader.acquireNextImage() ?: return
@@ -440,45 +516,24 @@ class Camera2BurstController(
 
         try {
             if (!burstInProgress) return
+            resetWatchdog()
+
             val plane = image.planes[0]
             val buffer = plane.buffer
             buffer.rewind()
             val profile = activeProfile ?: return
+            val ts = image.timestamp
 
+            // Frame 0: copy once, score Laplacian sharpness, wait for frame 1 to pick sharper reference!
             if (activeBurstHandle == 0L && pendingRefBuf == null) {
-                val ts = image.timestamp
-                val matched = burstResultsByTimestamp.remove(ts)
-                if (matched != null) {
-                    val meta = CameraCharacteristicsHelper.buildFrameMeta(
-                        profile = profile,
-                        result = matched,
-                        deviceRotationDeg = activeBurstRotationDeg,
-                        useGpuFinish = activeBurstUseGpu,
-                    )
-                    activeBurstMeta = meta
-                    burstResultsByTimestamp.clear()
-
-                    val handle = NativeIspBridge.beginBurst(
-                        refRawDirect = buffer,
-                        rowStrideBytes = plane.rowStride,
-                        pixelStrideBytes = plane.pixelStride,
-                        meta = meta,
-                        mode = activeBurstMode,
-                        profile = activeBurstColorProfile,
-                    )
-                    if (handle == 0L) {
-                        abortActiveBurst()
-                        listener.onBurstError("Native ISP failed to initialize burst.")
-                        return
-                    }
-                    activeBurstHandle = handle
-                    activeBurstReceived = 1
-                    listener.onBurstProgress(activeBurstReceived, activeBurstExpected)
-                    return
-                }
-
-                // Frame 0 arrived before its TotalCaptureResult: copy into temp buffer, close Image
-                // immediately, and wait up to 250 ms for the timestamp-matched result.
+                val sharpness = NativeIspBridge.computeSharpness(
+                    rawDirect = buffer,
+                    rowStrideBytes = plane.rowStride,
+                    pixelStrideBytes = plane.pixelStride,
+                    width = profile.rawSize.width,
+                    height = profile.rawSize.height,
+                )
+                buffer.rewind()
                 val copy = ByteBuffer.allocateDirect(buffer.remaining())
                 copy.put(buffer)
                 copy.flip()
@@ -486,24 +541,75 @@ class Camera2BurstController(
                 pendingRefTs = ts
                 pendingRefRowStride = plane.rowStride
                 pendingRefPixelStride = plane.pixelStride
-                val timeoutRunnable = Runnable {
-                    if (burstInProgress && pendingRefBuf != null) {
-                        Log.w(TAG, "Timed out waiting for frame-0 TotalCaptureResult; falling back to preview metadata")
-                        flushPendingRefWithResult(null)
-                    }
-                }
-                pendingRefTimeout = timeoutRunnable
-                backgroundHandler?.postDelayed(timeoutRunnable, RESULT_WAIT_TIMEOUT_MS)
+                pendingRefSharpness = sharpness
+                pendingRefResult = burstResultsByTimestamp.remove(ts)
+                activeBurstReceived = 1
+                listener.onBurstProgress(1, activeBurstExpected)
                 return
             }
 
-            // If frame 1 arrives while frame 0 is still awaiting its metadata, flush frame 0 immediately
-            // so burst frames stay strictly in order and ImageReader never stalls.
+            // Frame 1: compare sharpness against frame 0 and pick the SHARPER one as HDR+ reference!
             if (activeBurstHandle == 0L && pendingRefBuf != null) {
-                flushPendingRefWithResult(null)
-                if (activeBurstHandle == 0L) return
+                val buf0 = pendingRefBuf!!
+                val rs0 = pendingRefRowStride
+                val ps0 = pendingRefPixelStride
+                val sharp0 = pendingRefSharpness
+                val res0 = pendingRefResult
+                val res1 = burstResultsByTimestamp.remove(ts)
+                clearPendingRef()
+
+                val sharp1 = NativeIspBridge.computeSharpness(
+                    rawDirect = buffer,
+                    rowStrideBytes = plane.rowStride,
+                    pixelStrideBytes = plane.pixelStride,
+                    width = profile.rawSize.width,
+                    height = profile.rawSize.height,
+                )
+                buffer.rewind()
+                val useFrame1AsRef = (sharp1 > sharp0 * 1.05f)
+                val chosenResult = (if (useFrame1AsRef) res1 else res0)
+                    ?: res0 ?: res1 ?: burstResultsByTimestamp.values.firstOrNull() ?: latestPreviewResult
+                burstResultsByTimestamp.clear()
+
+                val meta = CameraCharacteristicsHelper.buildFrameMeta(
+                    profile = profile,
+                    result = chosenResult,
+                    deviceRotationDeg = activeBurstRotationDeg,
+                    useGpuFinish = activeBurstUseGpu,
+                )
+                activeBurstMeta = meta
+                Log.i(TAG, "Sharpest ref picked frame ${if (useFrame1AsRef) 1 else 0} (s0=%.1f, s1=%.1f)".format(sharp0, sharp1))
+
+                buf0.rewind()
+                val handle = if (useFrame1AsRef) {
+                    NativeIspBridge.beginBurst(buffer, plane.rowStride, plane.pixelStride, meta, activeBurstMode, activeBurstColorProfile)
+                } else {
+                    NativeIspBridge.beginBurst(buf0, rs0, ps0, meta, activeBurstMode, activeBurstColorProfile)
+                }
+                if (handle == 0L) {
+                    abortActiveBurst()
+                    listener.onBurstError("Native ISP failed to initialize burst.")
+                    return
+                }
+                activeBurstHandle = handle
+
+                // Immediately merge the other frame and drop buf0 right after this block exits.
+                val ok = if (useFrame1AsRef) {
+                    buf0.rewind()
+                    NativeIspBridge.addFrame(handle, buf0, rs0, ps0)
+                } else {
+                    buffer.rewind()
+                    NativeIspBridge.addFrame(handle, buffer, plane.rowStride, plane.pixelStride)
+                }
+                if (!ok) Log.w(TAG, "addFrame returned false on frame 1")
+
+                activeBurstReceived = 2
+                listener.onBurstProgress(activeBurstReceived, activeBurstExpected)
+                checkBurstCompletion()
+                return
             }
 
+            // Subsequent frames (2..N)
             val ok = NativeIspBridge.addFrame(
                 handle = activeBurstHandle,
                 rawDirect = buffer,
@@ -516,22 +622,7 @@ class Camera2BurstController(
 
             activeBurstReceived += 1
             listener.onBurstProgress(activeBurstReceived, activeBurstExpected)
-
-            if (activeBurstReceived >= activeBurstExpected) {
-                val handle = activeBurstHandle
-                val finishedMeta = activeBurstMeta ?: return
-                val finishedMode = activeBurstMode
-                val finishedColor = activeBurstColorProfile
-                activeBurstHandle = 0L
-                burstInProgress = false
-                listener.onBurstReadyForFinish(
-                    handle = handle,
-                    meta = finishedMeta,
-                    cameraProfile = profile,
-                    colorProfile = finishedColor,
-                    captureMode = finishedMode,
-                )
-            }
+            checkBurstCompletion()
         } finally {
             image.close()
         }
@@ -574,19 +665,24 @@ class Camera2BurstController(
             CameraMetadata.CONTROL_AE_MODE_ON
         }
 
-        // Night mode: cap exposure time to prevent handheld motion blur without OIS!
+        // Night mode: push up to 1/8s (back) / 1/10s (front) & full hardware ISO 4000/4800
+        // (fixes pitch-dark Night shot 112630 where prevExp*2 only gave +1 EV!).
         if (isBurst && targetMode == CaptureMode.NIGHT) {
             val prevResult = latestPreviewResult
             val expRange = profile.exposureRangeNs
             val isoRange = profile.isoRange
             val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_333_333L
-            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 400
-            val maxShutterNs = if (profile.isFront) 83_333_333L else 66_666_667L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 800
+            val maxShutterNs = if (profile.isFront) 100_000_000L else 125_000_000L
+            val maxIso = if (profile.isFront) 4800 else 4000
+            val boostMul = if (prevIso >= 800) 3.5 else 2.5
 
             if (expRange != null && isoRange != null) {
-                val targetExp = (prevExp * 2L).coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
-                val neededIso = (prevIso.toDouble() * (prevExp * 2.0) / targetExp.toDouble()).roundToInt()
-                val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
+                val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
+                val targetExp = (prevExp.toDouble() * boostMul).toLong()
+                    .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
+                val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
+                val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
@@ -625,6 +721,7 @@ class Camera2BurstController(
     }
 
     fun abortActiveBurst() {
+        cancelWatchdog()
         clearPendingRef()
         burstResultsByTimestamp.clear()
         val handle = activeBurstHandle
@@ -711,6 +808,6 @@ class Camera2BurstController(
 
     companion object {
         private const val TAG = "Redmi17Cam"
-        private const val RESULT_WAIT_TIMEOUT_MS = 250L
+        private const val BURST_WATCHDOG_MS = 2500L
     }
 }

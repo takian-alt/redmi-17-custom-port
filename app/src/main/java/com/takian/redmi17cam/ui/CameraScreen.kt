@@ -363,11 +363,12 @@ fun CameraScreen(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "Frames: %d/%d  w=%.2f  GPU=%s\nAlign: %.0fms  Merge: %.0fms  Finish: %.0fms\nLSC=%s  Noise=%s  HotPx=%d  RSS=%.1fMiB",
+                                    "Frames: %d/%d  w=%.2f  GPU=%s  MFSR=%s\nAlign: %.0fms  Merge: %.0fms  Finish: %.0fms\nLSC=%s  Noise=%s  HotPx=%d  RSS=%.1fMiB",
                                     s.framesAccepted,
                                     s.framesAccepted + s.framesRejected,
                                     s.avgTileWeight,
                                     if (s.usedVulkanGpu) "Vulkan" else "CPU",
+                                    if (s.subpixelActive) "On" else "Off",
                                     s.alignMs,
                                     s.mergeMs,
                                     s.finishMs,

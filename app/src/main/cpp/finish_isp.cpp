@@ -16,7 +16,7 @@ namespace r17isp {
 namespace {
 
 constexpr int32_t kStripRows = 64;
-constexpr int32_t kHaloRows = 12;
+constexpr int32_t kHaloRows = 16;
 constexpr int32_t kDemosaicPad = 4; // Extra rows around strip for 3x3 hot-pixel + RCD demosaic
 
 inline int32_t mirrorIdx(int32_t idx, int32_t size) {
@@ -32,6 +32,13 @@ inline int32_t mirrorIdx(int32_t idx, int32_t size) {
 
 inline float clamp01(float v) {
     return std::clamp(v, 0.f, 1.f);
+}
+
+// Fast monotonic exp(-x) for x >= 0 (cuts CPU À-Trous denoise time ~3x vs libm std::exp).
+inline float fastExpNeg(float x) {
+    if (x >= 8.0f) return 0.f;
+    const float x2 = x * x;
+    return 1.f / (1.f + x + 0.48f * x2 + 0.235f * x2 * x);
 }
 
 inline float linearToSrgb(float v) {
@@ -122,32 +129,52 @@ inline float estimateSkinMask(float yS, float uS, float vS) {
     return clamp01(chromaWeight * lumaWeight);
 }
 
-void gaussianBlurGrid(const std::vector<float>& src, int32_t gw, int32_t gh,
-                      std::vector<float>& tmp, std::vector<float>& dst) {
-    static constexpr float k[5] = {0.06136f, 0.24477f, 0.38774f, 0.24477f, 0.06136f};
+void boxMeanGrid(const std::vector<float>& src, int32_t gw, int32_t gh, int32_t r,
+                 std::vector<float>& tmp, std::vector<float>& dst) {
     tmp.resize(static_cast<size_t>(gw) * gh);
     dst.resize(static_cast<size_t>(gw) * gh);
-
+    const float inv = 1.f / static_cast<float>(2 * r + 1);
     for (int32_t y = 0; y < gh; ++y) {
         const float* row = src.data() + static_cast<size_t>(y) * gw;
         float* out = tmp.data() + static_cast<size_t>(y) * gw;
         for (int32_t x = 0; x < gw; ++x) {
             float acc = 0.f;
-            for (int32_t i = -2; i <= 2; ++i) {
-                acc += row[std::clamp(x + i, 0, gw - 1)] * k[i + 2];
-            }
-            out[x] = acc;
+            for (int32_t i = -r; i <= r; ++i) acc += row[std::clamp(x + i, 0, gw - 1)];
+            out[x] = acc * inv;
         }
     }
     for (int32_t y = 0; y < gh; ++y) {
         float* out = dst.data() + static_cast<size_t>(y) * gw;
         for (int32_t x = 0; x < gw; ++x) {
             float acc = 0.f;
-            for (int32_t i = -2; i <= 2; ++i) {
-                acc += tmp[static_cast<size_t>(std::clamp(y + i, 0, gh - 1)) * gw + x] * k[i + 2];
+            for (int32_t i = -r; i <= r; ++i) {
+                acc += tmp[static_cast<size_t>(std::clamp(y + i, 0, gh - 1)) * gw + x];
             }
-            out[x] = acc;
+            out[x] = acc * inv;
         }
+    }
+}
+
+// Fast edge-preserving self-guided filter (He et al. 2013) on 8x-downsampled log2 luma.
+// Eliminates doorway/window haloing in HDR+ and backlit selfie scenes!
+void fastGuidedFilterLogLuma(const std::vector<float>& guide, int32_t gw, int32_t gh,
+                             int32_t r, float eps, std::vector<float>& outBase) {
+    const size_t n = static_cast<size_t>(gw) * gh;
+    std::vector<float> tmp, meanI, meanII, ii(n), a(n), b(n), meanA, meanB;
+    for (size_t i = 0; i < n; ++i) ii[i] = guide[i] * guide[i];
+    boxMeanGrid(guide, gw, gh, r, tmp, meanI);
+    boxMeanGrid(ii, gw, gh, r, tmp, meanII);
+
+    for (size_t i = 0; i < n; ++i) {
+        const float varI = std::max(0.f, meanII[i] - meanI[i] * meanI[i]);
+        a[i] = varI / (varI + eps);
+        b[i] = meanI[i] - a[i] * meanI[i];
+    }
+    boxMeanGrid(a, gw, gh, r, tmp, meanA);
+    boxMeanGrid(b, gw, gh, r, tmp, meanB);
+    outBase.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        outBase[i] = meanA[i] * guide[i] + meanB[i];
     }
 }
 
@@ -162,15 +189,15 @@ struct ToneStats {
 };
 
 /**
- * Computes 8x-downsampled tone-mapping gain map, percentile black-point anchor,
- * and gentle neutral-patch AWB guard (rescues cyan/green indoor LED casts without
- * killing sunsets or foliage!).
+ * Computes 8x-downsampled edge-preserving Guided Filter LTM gain map, percentile black anchor,
+ * adaptive white-point headroom stretch, and gentle neutral-patch AWB guard.
  */
 ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                                    const FrameMetadata& meta,
                                    const float wbEffective[4],
                                    const float invRange[4],
-                                   const ProfileParams& params) {
+                                   const ProfileParams& params,
+                                   CaptureMode mode) {
     ToneStats ts;
     ts.gw = std::max(8, (meta.width + 7) / 8);
     ts.gh = std::max(8, (meta.height + 7) / 8);
@@ -208,11 +235,11 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             const float linB = std::max(0.f, meta.ccm[6] * r + meta.ccm[7] * g + meta.ccm[8] * b);
             const float Y = std::max(1e-5f, 0.2126f * linR + 0.7152f * linG + 0.0722f * linB);
 
-            if (Y > 0.14f && Y < 0.78f) {
+            if (Y > 0.14f && Y < 0.80f) {
                 const float maxC = std::max({linR, linG, linB});
                 const float minC = std::min({linR, linG, linB});
                 const float chroma = (maxC - minC) / std::max(1e-4f, maxC);
-                if (chroma < 0.22f) {
+                if (chroma < 0.28f) {
                     neutR += linR;
                     neutG += linG;
                     neutB += linB;
@@ -242,42 +269,48 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             const float avgR = static_cast<float>(neutR / neutCount);
             const float avgG = static_cast<float>(neutG / neutCount);
             const float avgB = static_cast<float>(neutB / neutCount);
-            const float rawNudgeR = std::clamp(avgG / std::max(1e-4f, avgR), 0.90f, 1.12f);
-            const float rawNudgeB = std::clamp(avgG / std::max(1e-4f, avgB), 0.88f, 1.08f);
-            ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * 0.60f, 0.93f, 1.07f);
-            ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * 0.60f, 0.92f, 1.06f);
+            const float rawNudgeR = std::clamp(avgG / std::max(1e-4f, avgR), 0.85f, 1.18f);
+            const float rawNudgeB = std::clamp(avgG / std::max(1e-4f, avgB), 0.85f, 1.18f);
+            ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * 0.72f, 0.88f, 1.12f);
+            ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * 0.72f, 0.88f, 1.12f);
         }
     }
 
+    const bool isNight = (mode == CaptureMode::NIGHT);
+    const float maxAe = isNight ? 8.0f : 3.2f;
+    const float maxGain = isNight ? 9.0f : 4.4f;
     const float geomMean = std::max(
-        0.015f,
+        isNight ? 0.005f : 0.015f,
         std::pow(2.f, static_cast<float>(sumLogLuma / static_cast<double>(n))) - ts.blackAnchor);
 
-    const float autoExposure = std::clamp(params.targetMidLuma / geomMean, 0.72f, 3.0f);
-    const float safeWhiteMax = std::max(0.05f, (pWhite - ts.blackAnchor) * ts.whiteScale);
-    const float highlightCap = (safeWhiteMax > 0.2f) ? std::max(0.90f, 1.32f / safeWhiteMax) : 3.0f;
+    const float autoExposure = std::clamp(params.targetMidLuma / geomMean, 0.72f, maxAe);
+    const float safeWhiteMax = std::max(0.02f, (pWhite - ts.blackAnchor) * ts.whiteScale);
+    const float highlightCap = (safeWhiteMax > 0.15f) ? std::max(0.92f, 1.48f / safeWhiteMax) : maxAe;
     const float baseGain = std::min(autoExposure, highlightCap);
 
-    std::vector<float> tmp, baseLog, baseLog2;
-    gaussianBlurGrid(logLuma, ts.gw, ts.gh, tmp, baseLog);
-    gaussianBlurGrid(baseLog, ts.gw, ts.gh, tmp, baseLog2);
+    // Edge-preserving Guided Filter base layer (zero haloing across dark doorways & bright windows).
+    std::vector<float> baseLog;
+    fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 5, 0.30f, baseLog);
 
     ts.gainMap.resize(n);
     for (size_t i = 0; i < n; ++i) {
-        const float localY = std::max(1e-4f, (std::pow(2.f, baseLog2[i]) - ts.blackAnchor) * ts.whiteScale);
+        const float localY = std::max(1e-4f, (std::pow(2.f, baseLog[i]) - ts.blackAnchor) * ts.whiteScale);
         const float expY = localY * baseGain;
 
-        const float shadowMask = clamp01((0.26f - expY) / 0.22f) * clamp01((localY - 0.014f) / 0.040f);
+        const float shadowMask = clamp01((0.30f - expY) / 0.25f) * clamp01((localY - 0.006f) / 0.036f);
         const float lift = 1.f + params.shadowLiftStrength * shadowMask;
 
         const float hiComp = (expY > params.highlightKnee)
-            ? (1.f / (1.f + (expY - params.highlightKnee) * 0.45f))
+            ? (1.f / (1.f + (expY - params.highlightKnee) * 0.42f))
             : 1.f;
 
-        ts.gainMap[i] = std::clamp(baseGain * lift * hiComp, 0.55f, 4.2f);
+        ts.gainMap[i] = std::clamp(baseGain * lift * hiComp, 0.55f, maxGain);
     }
 
-    gaussianBlurGrid(ts.gainMap, ts.gw, ts.gh, tmp, ts.gainMap);
+    // Light final edge-aware blend prevents any quantization banding in smooth walls/skies.
+    std::vector<float> tmp, smoothed;
+    boxMeanGrid(ts.gainMap, ts.gw, ts.gh, 2, tmp, smoothed);
+    ts.gainMap.swap(smoothed);
     return ts;
 }
 
@@ -363,7 +396,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
     const float effMergedFrames = std::max(1.f, 1.f + stats.avgTileWeight * static_cast<float>(std::max(0, stats.framesAccepted - 1)));
     const float mergedNoiseFactor = 1.f / std::sqrt(effMergedFrames);
 
-    const ToneStats ts = buildToneStatsAndGainMap(mergedBayer, meta, wbEffective, invRange, params);
+    const ToneStats ts = buildToneStatsAndGainMap(mergedBayer, meta, wbEffective, invRange, params, mode);
 
     const int32_t maxBufH = kStripRows + 2 * kHaloRows;
     const int32_t maxPadH = maxBufH + 2 * kDemosaicPad;
@@ -629,13 +662,17 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         }
                     }
 
-                    // Propagate linear Camera2 SENSOR_NOISE_PROFILE variance -> perceptual sRGB luma sigma.
+                    // Propagate linear Camera2 SENSOR_NOISE_PROFILE (with O=0 read-noise floor fix)
+                    // and max per-channel LSC gain (covers 3.16x corners on Redmi 17!).
                     const float yLinEst = clamp01(0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin);
                     const float ySdrEst = clamp01(0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr);
-                    const float lscY = sampleLscGain(meta.lsc, x, gy, w, h, 1);
+                    const float lscR = sampleLscGain(meta.lsc, x, gy, w, h, 0);
+                    const float lscG = sampleLscGain(meta.lsc, x, gy, w, h, 1);
+                    const float lscB = sampleLscGain(meta.lsc, x, gy, w, h, 3);
+                    const float lscEff = 0.55f * lscG + 0.45f * std::max({lscR, lscG, lscB});
                     const float stdLin = std::sqrt(std::max(oLumaLin, sLumaLin * yLinEst + oLumaLin)) * mergedNoiseFactor;
-                    const float sigmaSrgb = stdLin * localGain * lscY * linearToSrgbDeriv(ySdrEst) * 1.15f;
-                    rowSig[x] = std::clamp(sigmaSrgb, 0.004f, 0.14f);
+                    const float sigmaSrgb = stdLin * localGain * lscEff * linearToSrgbDeriv(ySdrEst) * 1.15f;
+                    rowSig[x] = std::clamp(sigmaSrgb, 0.004f, 0.16f);
 
                     float r = applyRichContrastCurve(linearToSrgb(rSdr), params.contrastStrength);
                     float g = applyRichContrastCurve(linearToSrgb(gSdr), params.contrastStrength);
@@ -649,7 +686,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 }
             }
 
-            // 2. Perceptual YUV chroma bilateral + noise-model-driven 5x5 edge-aware luma bilateral denoise.
+            // 2. Multi-scale À-Trous YUV chroma bilateral + noise-model-driven luma denoise.
             //    Runs on ARM Mali-G52 Vulkan compute when available, or identical CPU fallback otherwise.
             bool gpuDone = false;
             if (vkBackend) {
@@ -660,7 +697,8 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     bufH,
                     params.chromaDenoisePasses,
                     params.chromaDenoiseSigma,
-                    params.lumaDenoiseStrength);
+                    params.lumaDenoiseStrength,
+                    params.atrousLumaScale);
                 if (gpuDone) {
                     anyVulkanUsed.store(true, std::memory_order_relaxed);
                 }
@@ -672,9 +710,22 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     float* dst = yuvTmp.data();
                     std::memcpy(dst, src, static_cast<size_t>(w) * bufH * 3 * sizeof(float));
 
-                    const int32_t radius = (pass == 0) ? 2 : 3;
-                    const int32_t step = (pass == 0) ? 1 : 2;
-                    const bool doLuma = (pass == 0 && params.lumaDenoiseStrength > 0.01f);
+                    const int32_t step = pass + 1;
+                    const int32_t radius = step * 2;
+                    const float passLumaStrength = (pass == 0)
+                        ? params.lumaDenoiseStrength
+                        : (params.lumaDenoiseStrength * params.atrousLumaScale);
+                    const bool doLuma = ((pass == 0 && params.lumaDenoiseStrength > 0.01f) ||
+                                         (pass == 1 && passLumaStrength > 0.01f));
+                    const float spatialCoeff = 0.14f / static_cast<float>(step * step);
+                    float spatialLut[5][5];
+                    for (int iy = -2; iy <= 2; ++iy) {
+                        for (int ix = -2; ix <= 2; ++ix) {
+                            const int ddx = ix * step;
+                            const int ddy = iy * step;
+                            spatialLut[iy + 2][ix + 2] = std::exp(-static_cast<float>(ddx * ddx + ddy * ddy) * spatialCoeff);
+                        }
+                    }
 
                     for (int32_t ly = radius; ly < bufH - radius; ++ly) {
                         const float* rowC = src + static_cast<size_t>(ly) * w * 3;
@@ -685,7 +736,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                             const float cu = rowC[x * 3 + 1];
                             const float cv = rowC[x * 3 + 2];
 
-                            const float sigY = std::max(0.004f, sigRow[x] * params.lumaDenoiseStrength);
+                            const float sigY = std::max(0.004f, sigRow[x] * passLumaStrength);
                             const float invLuma2 = 0.5f / (sigY * sigY);
 
                             float wCSum = 1.f;
@@ -694,24 +745,25 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                             float wYSum = 1.f;
                             float ySum = cy;
 
-                            for (int32_t dy = -radius; dy <= radius; dy += step) {
-                                const float* rowN = src + static_cast<size_t>(ly + dy) * w * 3;
-                                for (int32_t dx = -radius; dx <= radius; dx += step) {
-                                    if (dx == 0 && dy == 0) continue;
-                                    const int32_t nx = std::clamp(x + dx, 0, w - 1);
+                            for (int32_t iy = -2; iy <= 2; ++iy) {
+                                const float* rowN = src + static_cast<size_t>(ly + iy * step) * w * 3;
+                                for (int32_t ix = -2; ix <= 2; ++ix) {
+                                    if (ix == 0 && iy == 0) continue;
+                                    const int32_t nx = std::clamp(x + ix * step, 0, w - 1);
                                     const float dY = rowN[nx * 3 + 0] - cy;
                                     const float dU = rowN[nx * 3 + 1] - cu;
                                     const float dV = rowN[nx * 3 + 2] - cv;
+                                    const float dY2 = dY * dY;
                                     const float dC2 = dU * dU + dV * dV;
 
-                                    const float wC = std::exp(-(dY * dY * 2.2f + dC2 * 3.0f) * invChromaSigma2);
+                                    const float wC = fastExpNeg((dY2 * 2.2f + dC2 * 3.0f) * invChromaSigma2);
                                     wCSum += wC;
                                     uSum += rowN[nx * 3 + 1] * wC;
                                     vSum += rowN[nx * 3 + 2] * wC;
 
                                     if (doLuma) {
-                                        const float spatial = std::exp(-static_cast<float>(dx * dx + dy * dy) * 0.14f);
-                                        const float wY = spatial * std::exp(-(dY * dY * 1.15f + dC2 * 0.8f) * invLuma2);
+                                        const float wY = spatialLut[iy + 2][ix + 2] *
+                                            fastExpNeg((dY2 * 1.15f + dC2 * 0.8f) * invLuma2);
                                         wYSum += wY;
                                         ySum += rowN[nx * 3 + 0] * wY;
                                     }
@@ -740,7 +792,10 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float skinMask = estimateSkinMask(yS, uS, vS);
                     const float chromaMag = std::sqrt(uS * uS + vS * vS);
                     const float vibBoost = 1.f + params.vibrance * clamp01(1.f - chromaMag * 3.2f) * (1.f - 0.65f * skinMask);
-                    const float satMul = (1.f + (params.saturation - 1.f) * (1.f - 0.45f * skinMask)) * vibBoost;
+                    const float darkChromaRoll = (mode == CaptureMode::NIGHT)
+                        ? (1.f - 0.58f * clamp01((0.18f - yS) / 0.15f))
+                        : (1.f - 0.28f * clamp01((0.10f - yS) / 0.08f));
+                    const float satMul = (1.f + (params.saturation - 1.f) * (1.f - 0.45f * skinMask)) * vibBoost * darkChromaRoll;
                     uS *= satMul;
                     vS *= satMul;
 

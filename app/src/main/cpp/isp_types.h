@@ -68,8 +68,13 @@ struct FrameMetadata {
 };
 
 // Returns calibrated noise model (uses Camera2 SENSOR_NOISE_PROFILE when valid,
-// otherwise a conservative empirical Helio G91-Ultra / small-sensor ISO fallback).
+// and fixes the real Redmi 17 / MediaTek mt6768 HAL bug where read-noise offset O == 0.0!).
 inline NoiseModel effectiveNoiseModel(const FrameMetadata& meta) {
+    const float g = std::clamp(static_cast<float>(meta.iso) / 100.f, 1.f, 32.f);
+    // Calibrated read-noise floor for Redmi 17 (mt6768) small CMOS sensors (front sensor is smaller).
+    const float oFloor = std::clamp((meta.isFront ? 3.4e-5f : 2.2e-5f) * g * g, 1e-6f, 0.012f);
+    const float sFallback = std::clamp((meta.isFront ? 2.4e-4f : 2.1e-4f) * g, 1e-5f, 0.020f);
+
     if (meta.noise.fromHal) {
         bool sane = false;
         for (int i = 0; i < 4; ++i) {
@@ -78,16 +83,19 @@ inline NoiseModel effectiveNoiseModel(const FrameMetadata& meta) {
                 break;
             }
         }
-        if (sane) return meta.noise;
+        if (sane) {
+            NoiseModel fixed = meta.noise;
+            for (int i = 0; i < 4; ++i) {
+                if (fixed.s[i] < 1e-7f) fixed.s[i] = sFallback;
+                if (fixed.o[i] < 1e-6f) fixed.o[i] = oFloor;
+            }
+            return fixed;
+        }
     }
-    const float g = std::clamp(static_cast<float>(meta.iso) / 100.f, 1.f, 32.f);
-    // Empirical [0..1] linear noise curve for a ~1/2.5" binned mobile CMOS sensor.
-    const float sVal = std::clamp(1.8e-4f * g, 1e-5f, 0.015f);
-    const float oVal = std::clamp(2.5e-5f * g * g, 1e-6f, 0.008f);
     NoiseModel fb;
     for (int i = 0; i < 4; ++i) {
-        fb.s[i] = sVal;
-        fb.o[i] = oVal;
+        fb.s[i] = sFallback;
+        fb.o[i] = oFloor;
     }
     fb.fromHal = false;
     return fb;
@@ -110,9 +118,10 @@ struct ProfileParams {
     float clarityStrength;    // Mid-frequency micro-contrast (texture depth)
     float sharpenStrength;    // Fine-detail Y-channel unsharp mask strength
     float sharpenHaloClamp;   // Max per-pixel sharpen delta in [0, 1]
-    int chromaDenoisePasses;  // Perceptual YUV chroma denoise passes
+    int chromaDenoisePasses;  // Multi-scale YUV passes (1=5x5, 2=5x5+9x9, 3=5x5+9x9+13x13)
     float chromaDenoiseSigma; // Range sigma in perceptual sRGB YUV space
-    float lumaDenoiseStrength;// Noise-model-driven edge-aware luma denoise scale (smooths flat walls!)
+    float lumaDenoiseStrength;// Fine 5x5 noise-model-driven edge-aware luma denoise scale
+    float atrousLumaScale;    // Scale factor for Pass 1 (9x9 À-Trous) medium-frequency mottle denoise
     float wienerC;            // Wiener frequency shrinkage aggressiveness (1.0 HDR+, 1.4 Night)
     float mergeMinDist;       // Temporal L1 below which weight = 1.0 (16-bit normalized l0)
     float mergeMaxDist;       // Temporal L1 above which tile is rejected
@@ -125,91 +134,99 @@ inline ProfileParams getProfileParams(ColorProfile profile, CaptureMode mode, in
 
     ProfileParams p{};
     if (profile == ColorProfile::SIGNATURE) {
-        // Unified Flagship Hybrid (v0.3 default):
-        //   - iPhone's warm-natural white balance, flattering skin tones & smooth highlight roll-off
-        //   - Pixel's crisp micro-contrast, rich clean shadows & RCD detail
-        p.targetMidLuma = 0.137f;
-        p.shadowLiftStrength = 0.17f;
-        p.wbBiasR = 1.028f;
-        p.wbBiasG = 0.995f;
-        p.wbBiasB = 0.952f;
-        p.contrastStrength = 1.44f;
+        // Unified Flagship Hybrid (v0.4 tuned on real indoor + outdoor + selfie shots):
+        //   - Neutral crisp whites (stops warm-LED peach wall & yellow sunlight shift)
+        //   - Balanced sparkling headroom + rich clean shadows + multi-scale denoise
+        p.targetMidLuma = 0.146f;
+        p.shadowLiftStrength = 0.21f;
+        p.wbBiasR = 1.008f;
+        p.wbBiasG = 0.997f;
+        p.wbBiasB = 0.986f;
+        p.contrastStrength = 1.42f;
         p.blackPercentile = 0.006f;
         p.blackFloorTarget = 0.0035f;
-        p.highlightKnee = 0.86f;
-        p.saturation = 1.12f;
-        p.vibrance = 0.15f;
-        p.warmSkinBoost = 0.020f;
-        p.skinSharpenFactor = 0.52f;
-        p.clarityStrength = 0.28f;
-        p.sharpenStrength = 1.50f;
+        p.highlightKnee = 0.87f;
+        p.saturation = 1.07f;
+        p.vibrance = 0.12f;
+        p.warmSkinBoost = 0.018f;
+        p.skinSharpenFactor = 0.48f;
+        p.clarityStrength = 0.27f;
+        p.sharpenStrength = 1.48f;
         p.sharpenHaloClamp = 0.088f;
-        p.chromaDenoisePasses = 1;
-        p.chromaDenoiseSigma = 0.032f;
-        p.lumaDenoiseStrength = 1.15f;
+        p.chromaDenoisePasses = 2;
+        p.chromaDenoiseSigma = 0.033f;
+        p.lumaDenoiseStrength = 1.25f;
+        p.atrousLumaScale = 0.95f;
     } else if (profile == ColorProfile::PIXEL) {
-        p.targetMidLuma = 0.135f;
-        p.shadowLiftStrength = 0.18f;
-        p.wbBiasR = 1.015f;
-        p.wbBiasG = 0.995f;
-        p.wbBiasB = 0.965f;
-        p.contrastStrength = 1.46f;
+        p.targetMidLuma = 0.144f;
+        p.shadowLiftStrength = 0.22f;
+        p.wbBiasR = 1.000f;
+        p.wbBiasG = 0.998f;
+        p.wbBiasB = 0.996f;
+        p.contrastStrength = 1.45f;
         p.blackPercentile = 0.006f;
         p.blackFloorTarget = 0.003f;
-        p.highlightKnee = 0.85f;
-        p.saturation = 1.13f;
-        p.vibrance = 0.16f;
-        p.warmSkinBoost = 0.012f;
-        p.skinSharpenFactor = 0.58f;
-        p.clarityStrength = 0.30f;
-        p.sharpenStrength = 1.60f;
+        p.highlightKnee = 0.86f;
+        p.saturation = 1.08f;
+        p.vibrance = 0.13f;
+        p.warmSkinBoost = 0.010f;
+        p.skinSharpenFactor = 0.54f;
+        p.clarityStrength = 0.29f;
+        p.sharpenStrength = 1.56f;
         p.sharpenHaloClamp = 0.095f;
-        p.chromaDenoisePasses = 1;
+        p.chromaDenoisePasses = 2;
         p.chromaDenoiseSigma = 0.032f;
-        p.lumaDenoiseStrength = 1.00f;
+        p.lumaDenoiseStrength = 1.15f;
+        p.atrousLumaScale = 0.90f;
     } else { // ColorProfile::IPHONE
-        p.targetMidLuma = 0.138f;
-        p.shadowLiftStrength = 0.16f;
-        p.wbBiasR = 1.035f;
-        p.wbBiasG = 0.995f;
-        p.wbBiasB = 0.945f;
-        p.contrastStrength = 1.40f;
+        p.targetMidLuma = 0.148f;
+        p.shadowLiftStrength = 0.19f;
+        p.wbBiasR = 1.018f;
+        p.wbBiasG = 0.996f;
+        p.wbBiasB = 0.972f;
+        p.contrastStrength = 1.38f;
         p.blackPercentile = 0.006f;
         p.blackFloorTarget = 0.004f;
-        p.highlightKnee = 0.86f;
-        p.saturation = 1.11f;
-        p.vibrance = 0.14f;
-        p.warmSkinBoost = 0.026f;
-        p.skinSharpenFactor = 0.48f;
-        p.clarityStrength = 0.25f;
-        p.sharpenStrength = 1.42f;
+        p.highlightKnee = 0.87f;
+        p.saturation = 1.06f;
+        p.vibrance = 0.11f;
+        p.warmSkinBoost = 0.024f;
+        p.skinSharpenFactor = 0.44f;
+        p.clarityStrength = 0.24f;
+        p.sharpenStrength = 1.40f;
         p.sharpenHaloClamp = 0.085f;
-        p.chromaDenoisePasses = 1;
-        p.chromaDenoiseSigma = 0.032f;
-        p.lumaDenoiseStrength = 1.25f;
+        p.chromaDenoisePasses = 2;
+        p.chromaDenoiseSigma = 0.034f;
+        p.lumaDenoiseStrength = 1.35f;
+        p.atrousLumaScale = 1.00f;
     }
 
     p.wienerC = 1.0f;
 
     if (isFront) {
-        p.shadowLiftStrength += 0.05f;
+        // Front camera (BGGR, 3.65x2.74 mm, f/2.05) needs stronger shadow luma & chroma cleanup
+        // to eliminate dark headboard/background grain while keeping eyes & hair razor sharp.
+        p.shadowLiftStrength += 0.06f;
         p.clarityStrength *= 0.72f;
-        p.sharpenStrength *= 0.82f;
-        p.skinSharpenFactor *= 0.85f;
-        p.chromaDenoiseSigma *= 1.15f;
-        p.lumaDenoiseStrength *= 1.15f;
+        p.sharpenStrength *= 0.80f;
+        p.skinSharpenFactor *= 0.80f;
+        p.chromaDenoisePasses = 3;
+        p.chromaDenoiseSigma *= 1.25f;
+        p.lumaDenoiseStrength *= 1.38f;
+        p.atrousLumaScale *= 1.28f;
     }
 
     if (mode == CaptureMode::NIGHT) {
         p.targetMidLuma += 0.026f;
         p.shadowLiftStrength += 0.12f;
         p.contrastStrength = std::max(1.24f, p.contrastStrength - 0.10f);
-        p.saturation = std::max(1.06f, p.saturation - 0.04f);
+        p.saturation = std::max(1.04f, p.saturation - 0.03f);
         p.clarityStrength *= 0.80f;
         p.sharpenStrength *= 0.85f;
-        p.chromaDenoisePasses = 2;
-        p.chromaDenoiseSigma = 0.045f;
-        p.lumaDenoiseStrength *= 1.35f;
+        p.chromaDenoisePasses = 3;
+        p.chromaDenoiseSigma = std::max(p.chromaDenoiseSigma, 0.046f);
+        p.lumaDenoiseStrength *= 1.40f;
+        p.atrousLumaScale *= 1.45f;
         p.wienerC = 1.4f;
     }
 
@@ -236,6 +253,8 @@ struct BurstStats {
     bool lscApplied = false;
     bool noiseProfileFromHal = false;
     bool usedVulkanGpu = false;
+    bool subpixelActive = false;
+    float refSharpnessScore = 0.f;
 };
 
 inline int bayerColorIndex(CfaPattern cfa, int x, int y) {

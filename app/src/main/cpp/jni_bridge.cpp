@@ -34,6 +34,21 @@ struct FinalizedMerge {
 
 extern "C" {
 
+JNIEXPORT jfloat JNICALL
+Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeComputeSharpness(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobject rawBuffer,
+    jint rowStrideBytes,
+    jint pixelStrideBytes,
+    jint width,
+    jint height) {
+    if (!rawBuffer) return 0.f;
+    auto* rawPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer));
+    if (!rawPtr) return 0.f;
+    return r17isp::computeRawSharpness(rawPtr, rowStrideBytes, pixelStrideBytes, width, height);
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeBeginBurst(
     JNIEnv* env,
@@ -131,10 +146,6 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeAddFrame(
     return session->merger.accumulate(rawPtr, rowStrideBytes, pixelStrideBytes) ? JNI_TRUE : JNI_FALSE;
 }
 
-/**
- * Step 1 of finalize: frees ref_ and accumNum_/accumDen_ BEFORE caller allocates outRgb (36 MiB),
- * keeping whole-app peak RSS well inside our 180 MiB ceiling on 4 GB devices.
- */
 JNIEXPORT jlong JNICALL
 Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeFinalizeMerge(
     JNIEnv* env,
@@ -153,7 +164,7 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeFinalizeMerge(
     fm->meta = std::move(session->meta);
     fm->mode = session->mode;
     fm->stats = session->merger.stats();
-    session.reset(); // Release all burst alignment/merge buffers immediately!
+    session.reset();
 
     if (outMergedBayerDirectBufferOrNull) {
         auto* outBayer = static_cast<uint8_t*>(env->GetDirectBufferAddress(outMergedBayerDirectBufferOrNull));
@@ -168,12 +179,12 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeFinalizeMerge(
 }
 
 /**
- * Step 2 of finalize: runs strip-based RCD + LSC + hot-pixel + Vulkan/CPU YUV finish ISP.
- * outStatsArray (optional, length >= 13):
+ * outStatsArray (length >= 14):
  *   [0] framesAccepted, [1] framesRejected, [2] avgTileWeight,
  *   [3] alignMs, [4] mergeMs, [5] finishMs,
  *   [6] peakRssKb, [7] gainmapMinLog2, [8] gainmapMaxLog2,
- *   [9] hotPixelsFixed, [10] lscApplied, [11] noiseProfileFromHal, [12] usedVulkanGpu
+ *   [9] hotPixelsFixed, [10] lscApplied, [11] noiseProfileFromHal,
+ *   [12] usedVulkanGpu, [13] subpixelActive
  */
 JNIEXPORT jboolean JNICALL
 Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeRunFinish(
@@ -212,15 +223,15 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeRunFinish(
     std::vector<uint16_t>().swap(fm->mergedBayer);
 
     LOGI("Burst done: accepted=%d rejected=%d avgW=%.2f align=%.1fms merge=%.1fms finish=%.1fms "
-         "hotPx=%d lsc=%d halNoise=%d vulkan=%d peakRss=%lldKB",
+         "hotPx=%d lsc=%d halNoise=%d vulkan=%d subpx=%d peakRss=%lldKB",
          fm->stats.framesAccepted, fm->stats.framesRejected, fm->stats.avgTileWeight,
          fm->stats.alignMs, fm->stats.mergeMs, fm->stats.finishMs,
          fm->stats.hotPixelsFixed, fm->stats.lscApplied ? 1 : 0,
          fm->stats.noiseProfileFromHal ? 1 : 0, fm->stats.usedVulkanGpu ? 1 : 0,
-         static_cast<long long>(fm->stats.peakRssKb));
+         fm->stats.subpixelActive ? 1 : 0, static_cast<long long>(fm->stats.peakRssKb));
 
-    if (outStatsArray && env->GetArrayLength(outStatsArray) >= 13) {
-        const jdouble arr[13] = {
+    if (outStatsArray && env->GetArrayLength(outStatsArray) >= 14) {
+        const jdouble arr[14] = {
             static_cast<jdouble>(fm->stats.framesAccepted),
             static_cast<jdouble>(fm->stats.framesRejected),
             static_cast<jdouble>(fm->stats.avgTileWeight),
@@ -234,8 +245,9 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeRunFinish(
             fm->stats.lscApplied ? 1.0 : 0.0,
             fm->stats.noiseProfileFromHal ? 1.0 : 0.0,
             fm->stats.usedVulkanGpu ? 1.0 : 0.0,
+            fm->stats.subpixelActive ? 1.0 : 0.0,
         };
-        env->SetDoubleArrayRegion(outStatsArray, 0, 13, arr);
+        env->SetDoubleArrayRegion(outStatsArray, 0, 14, arr);
     }
 
     return ok ? JNI_TRUE : JNI_FALSE;

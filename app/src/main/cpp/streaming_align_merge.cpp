@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -208,11 +209,14 @@ void wienerBlendTile32(const uint16_t* refPtr,
                        int32_t w, int32_t h,
                        int32_t tileX0, int32_t tileY0,
                        Offset2i off,
+                       float subFx,
+                       float subFy,
                        const FrameMetadata& meta,
                        const NoiseModel& noise,
                        float wienerC,
                        uint16_t outTile[32][32]) {
     const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
+    const bool useSubpixel = (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f);
     float refBlk[8][8], altBlk[8][8], refDct[8][8], altDct[8][8], outBlk[8][8];
 
     for (int cy = 0; cy < 2; ++cy) {
@@ -240,9 +244,22 @@ void wienerBlendTile32(const uint16_t* refPtr,
                             const float rv = (gx >= 0 && gx < w && gy >= 0 && gy < h)
                                 ? static_cast<float>(refPtr[static_cast<size_t>(gy) * w + gx])
                                 : 0.f;
-                            const float av = (rowOk && ax >= 0 && ax < w)
-                                ? static_cast<float>(altPtr[static_cast<size_t>(ay) * w + ax])
-                                : rv;
+                            float av = rv;
+                            if (rowOk && ax >= 0 && ax < w) {
+                                av = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + ax]);
+                                // Same-color Bayer sub-pixel phase refinement (never crosses CFA colors!).
+                                if (useSubpixel && ax >= 2 && ax + 2 < w && ay >= 2 && ay + 2 < h) {
+                                    const float aL = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + (ax - 2)]);
+                                    const float aR = static_cast<float>(altPtr[static_cast<size_t>(ay) * w + (ax + 2)]);
+                                    const float aU = static_cast<float>(altPtr[static_cast<size_t>(ay - 2) * w + ax]);
+                                    const float aD = static_cast<float>(altPtr[static_cast<size_t>(ay + 2) * w + ax]);
+                                    const float dX = (aR - aL) * 0.25f;
+                                    const float dY = (aD - aU) * 0.25f;
+                                    const float minN = std::min({av, aL, aR, aU, aD});
+                                    const float maxN = std::max({av, aL, aR, aU, aD});
+                                    av = std::clamp(av + subFx * dX + subFy * dY, minN, maxN);
+                                }
+                            }
                             refBlk[by][bx] = rv;
                             altBlk[by][bx] = av;
                             sumVal += rv;
@@ -304,6 +321,49 @@ int64_t getCurrentPeakRssKb() {
         }
     }
     return 0;
+}
+
+float computeRawSharpness(const uint8_t* rawBytes,
+                          int32_t rowStrideBytes,
+                          int32_t pixelStrideBytes,
+                          int32_t width,
+                          int32_t height) {
+    if (!rawBytes || width < 32 || height < 32 || pixelStrideBytes < 2) return 0.f;
+    // Sample central 60% where subjects/focus usually sit; step by 4 even pixels to stay same-color Bayer.
+    const int32_t x0 = (width / 5) & ~1;
+    const int32_t x1 = (width - width / 5) & ~1;
+    const int32_t y0 = (height / 5) & ~1;
+    const int32_t y1 = (height - height / 5) & ~1;
+
+    auto readPx = [&](int32_t x, int32_t y) -> float {
+        uint16_t v = 0;
+        std::memcpy(&v,
+                    rawBytes + static_cast<size_t>(y) * rowStrideBytes +
+                        static_cast<size_t>(x) * pixelStrideBytes,
+                    sizeof(uint16_t));
+        return static_cast<float>(v);
+    };
+
+    double sum = 0.0;
+    double sq = 0.0;
+    int64_t cnt = 0;
+    for (int32_t y = y0 + 2; y < y1 - 2; y += 6) {
+        for (int32_t x = x0 + 2; x < x1 - 2; x += 6) {
+            const float c = readPx(x, y);
+            const float l = readPx(x - 2, y);
+            const float r = readPx(x + 2, y);
+            const float u = readPx(x, y - 2);
+            const float d = readPx(x, y + 2);
+            const double lap = 4.0 * c - l - r - u - d;
+            sum += lap;
+            sq += lap * lap;
+            ++cnt;
+        }
+    }
+    if (cnt < 16) return 0.f;
+    const double mean = sum / static_cast<double>(cnt);
+    const double var = std::max(0.0, sq / static_cast<double>(cnt) - mean * mean);
+    return static_cast<float>(var);
 }
 
 void StreamingAlignMerge::precomputeWindow() {
@@ -787,7 +847,8 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
     // Accumulate Wiener-filtered 32x32 tiles directly into accumNum_ using 4 disjoint phases
     // (phaseY in {0,1}, phaseX in {0,1}) -> ZERO mutexes, ZERO races, ZERO extra full-frame RAM!
     const NoiseModel noise = effectiveNoiseModel(meta_);
-    stats_.noiseProfileFromHal = noise.fromHal;
+    stats_.noiseProfileFromHal = meta_.noise.fromHal;
+    std::atomic<bool> anySubpixel{false};
 
     for (int32_t phaseY = 0; phaseY < 2; ++phaseY) {
         for (int32_t phaseX = 0; phaseX < 2; ++phaseX) {
@@ -798,15 +859,55 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                 for (int32_t ri = r0; ri < r1; ++ri) {
                     const int32_t ty = phaseY + ri * 2;
                     const int32_t tileY0 = ty * kTileStep;
+                    const int32_t ry = ty * 8;
                     for (int32_t tx = phaseX; tx < numTx_; tx += 2) {
                         const size_t tIdx = static_cast<size_t>(ty) * numTx_ + tx;
                         const uint32_t tw = tileWeights_[tIdx];
                         if (tw == 0) continue;
                         const int32_t tileX0 = tx * kTileStep;
+                        const int32_t rx = tx * 8;
+                        const Offset2i off = tileOffsets_[tIdx];
+                        const int32_t ax0 = rx + (off.x / 2);
+                        const int32_t ay0 = ry + (off.y / 2);
+
+                        // Parabolic sub-pixel shift estimate on l0 around the integer winner.
+                        float subFx = 0.f, subFy = 0.f;
+                        int32_t v0 = 0, vL = 0, vR = 0, vU = 0, vD = 0;
+                        const int32_t s0 = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0, v0);
+                        const int32_t sL = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0 - 1, ay0, vL);
+                        const int32_t sR = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0 + 1, ay0, vR);
+                        const int32_t sU = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0 - 1, vU);
+                        const int32_t sD = sad16x16Valid(refPyr_.l0.data(), altPyr_.l0.data(),
+                                                         refPyr_.w0, refPyr_.h0, rx, ry, ax0, ay0 + 1, vD);
+                        if (v0 >= 192 && vL >= 192 && vR >= 192) {
+                            const float m0 = static_cast<float>(s0) / v0;
+                            const float mL = static_cast<float>(sL) / vL;
+                            const float mR = static_cast<float>(sR) / vR;
+                            const float denom = mL - 2.f * m0 + mR;
+                            if (denom > 1e-2f) {
+                                subFx = std::clamp(0.5f * (mL - mR) / denom, -0.5f, 0.5f) * 1.5f;
+                            }
+                        }
+                        if (v0 >= 192 && vU >= 192 && vD >= 192) {
+                            const float m0 = static_cast<float>(s0) / v0;
+                            const float mU = static_cast<float>(sU) / vU;
+                            const float mD = static_cast<float>(sD) / vD;
+                            const float denom = mU - 2.f * m0 + mD;
+                            if (denom > 1e-2f) {
+                                subFy = std::clamp(0.5f * (mU - mD) / denom, -0.5f, 0.5f) * 1.5f;
+                            }
+                        }
+                        if (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f) {
+                            anySubpixel.store(true, std::memory_order_relaxed);
+                        }
 
                         wienerBlendTile32(
                             ref_.data(), altPtr, w_, h_,
-                            tileX0, tileY0, tileOffsets_[tIdx],
+                            tileX0, tileY0, off, subFx, subFy,
                             meta_, noise, params_.wienerC, mergedTile);
 
                         const int32_t yEnd = std::min(h_, tileY0 + kTileSize);
@@ -825,6 +926,9 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                 }
             });
         }
+    }
+    if (anySubpixel.load(std::memory_order_relaxed)) {
+        stats_.subpixelActive = true;
     }
 
     const auto tMerged = std::chrono::steady_clock::now();
