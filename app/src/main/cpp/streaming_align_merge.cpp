@@ -138,9 +138,19 @@ void gaussDown4(const uint16_t* src, int32_t sw, int32_t sh,
     });
 }
 
+// Simple branch-bounded insertion sort for <= 9 elements (zero GCC -Warray-bounds warnings & faster than std::sort).
 inline int32_t medianOf9(std::array<int32_t, 9>& vals, int count) {
-    std::sort(vals.begin(), vals.begin() + count);
-    return vals[count / 2];
+    const int n = std::clamp(count, 1, 9);
+    for (int i = 1; i < n; ++i) {
+        const int32_t key = vals[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > key) {
+            vals[j + 1] = vals[j];
+            --j;
+        }
+        vals[j + 1] = key;
+    }
+    return vals[n / 2];
 }
 
 // Exact orthonormal 8-point separable DCT-II (exploits even/odd butterfly symmetry).
@@ -811,7 +821,8 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
             }
         }
         if (cnt >= 64 && altSum > 100.0) {
-            const float gainScale = std::clamp(static_cast<float>(refSum / altSum), 0.85f, 1.15f);
+            // Supports both minor 50 Hz LED flicker (+/-15%) and -1.0 EV HDR+ bracketed frames (up to 2.25x).
+            const float gainScale = std::clamp(static_cast<float>(refSum / altSum), 0.65f, 2.25f);
             if (std::abs(gainScale - 1.0f) > 0.02f) {
                 const size_t nPx = static_cast<size_t>(w_) * h_;
                 if (altPtr != altScratch_.data()) {

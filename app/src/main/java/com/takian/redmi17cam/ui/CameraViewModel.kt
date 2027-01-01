@@ -216,6 +216,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         _uiState.update { it.copy(errorMessage = null) }
     }
 
+    fun onPreviewCenterLuma(luma01: Float) {
+        controller.updatePreviewCenterLuma(luma01)
+    }
+
     fun onShutterPressed(deviceRotationDeg: Int) {
         val state = _uiState.value
         if (state.isCapturing) return

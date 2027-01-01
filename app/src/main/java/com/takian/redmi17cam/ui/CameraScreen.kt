@@ -109,9 +109,11 @@ fun CameraScreen(
     onEvChange: (Int) -> Unit,
     onTapFocus: (Float, Float) -> Unit,
     onDismissError: () -> Unit,
+    onCenterLumaSample: (Float) -> Unit = {},
 ) {
     val context = LocalContext.current
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
+    var lastLumaSampleMs by remember { mutableStateOf(0L) }
 
     LaunchedEffect(focusTapPos) {
         if (focusTapPos != null) {
@@ -270,7 +272,29 @@ fun CameraScreen(
                                         return true
                                     }
 
-                                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                                        val now = android.os.SystemClock.uptimeMillis()
+                                        if (state.isFrontCamera && now - lastLumaSampleMs >= 450L) {
+                                            lastLumaSampleMs = now
+                                            runCatching {
+                                                val bmp = getBitmap(24, 24) ?: return@runCatching
+                                                var sum = 0.0
+                                                var cnt = 0
+                                                for (y in 6 until 18) {
+                                                    for (x in 6 until 18) {
+                                                        val p = bmp.getPixel(x, y)
+                                                        val r = ((p shr 16) and 0xFF) / 255.0
+                                                        val g = ((p shr 8) and 0xFF) / 255.0
+                                                        val b = (p and 0xFF) / 255.0
+                                                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                                                        ++cnt
+                                                    }
+                                                }
+                                                bmp.recycle()
+                                                if (cnt > 0) onCenterLumaSample((sum / cnt).toFloat())
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

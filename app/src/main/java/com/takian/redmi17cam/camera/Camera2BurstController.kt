@@ -151,6 +151,10 @@ class Camera2BurstController(
         }
 
         closeCamera()
+        // Reset per-session MediaTek HAL clamping state so a transient thermal/AE clamp doesn't stick forever.
+        frontManualHalClamped = false
+        lastRequestedManualExpNs = 0L
+        lastRequestedManualIso = 0
         activeProfile = profile
         previewSurfaceTexture = surfaceTexture
         surfaceTexture.setDefaultBufferSize(profile.previewSize.width, profile.previewSize.height)
@@ -336,6 +340,12 @@ class Camera2BurstController(
         burstWatchdog = null
     }
 
+    @Volatile private var latestPreviewCenterLuma: Float = -1f
+
+    fun updatePreviewCenterLuma(luma01: Float) {
+        latestPreviewCenterLuma = luma01.coerceIn(0f, 1f)
+    }
+
     fun captureBurst(
         mode: CaptureMode,
         colorProfile: ColorProfile,
@@ -499,12 +509,26 @@ class Camera2BurstController(
 
         try {
             val requests = ArrayList<CaptureRequest>(numFrames)
+            val prevExpHdr = latestPreviewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val prevIsoHdr = latestPreviewResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val wantUnderexpBracket = (mode == CaptureMode.HDR_PLUS && !profile.isFront &&
+                numFrames >= 5 && currentEvIndex == 0 && prevExpHdr > 0L && prevIsoHdr > 0 &&
+                profile.exposureRangeNs != null)
             for (i in 0 until numFrames) {
+                val isBracketFrame = wantUnderexpBracket && (i == numFrames - 1)
                 val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(rSurface)
                     applyBaseControls(this, profile, isBurst = true, targetMode = mode)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    if (isBracketFrame) {
+                        val expRange = profile.exposureRangeNs!!
+                        val bracketExp = (prevExpHdr / 2L).coerceIn(expRange.lower, expRange.upper) // -1.0 EV highlight frame
+                        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, bracketExp)
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(bracketExp + 2_000_000L, 33_333_333L))
+                        set(CaptureRequest.SENSOR_SENSITIVITY, prevIsoHdr)
+                    }
                     if (mode == CaptureMode.HDR_PLUS && profile.supportsZsl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
                     }
@@ -827,7 +851,13 @@ class Camera2BurstController(
             val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val isoT = ((prevIso.toFloat() - 350f) / 550f).coerceIn(0f, 1f)
             val expT = ((prevExp.toFloat() - 18_000_000f) / 14_000_000f).coerceIn(0f, 1f)
-            val dimT = maxOf(isoT, (isoT * 0.6f + expT * 0.4f).coerceIn(0f, 1f))
+            // Combine center/face luma with global ISO so bright backlit windows never fool the trigger.
+            val lumaT = if (latestPreviewCenterLuma in 0f..1f) {
+                ((0.46f - latestPreviewCenterLuma) / 0.28f).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            val dimT = maxOf(isoT, lumaT, (isoT * 0.6f + expT * 0.4f).coerceIn(0f, 1f))
             if (dimT > 0.12f && expRange != null && isoRange != null && prevExp > 0L && prevIso > 0) {
                 val maxShutterNs = 60_000_000L // 60ms = clean 10ms multiple for 50 Hz power grid anti-banding
                 val maxIso = 4800

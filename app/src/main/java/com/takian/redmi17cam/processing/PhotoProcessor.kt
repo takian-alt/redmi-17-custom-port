@@ -285,7 +285,9 @@ class PhotoProcessor(private val context: Context) {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             DngCreator(cameraProfile.characteristics, result).use { creator ->
-                val exifOrient = when (meta.rotationDeg) {
+                // DNG stores un-mirrored linear RAW sensor data, so apply standard EXIF rotation tag.
+                val normDeg = ((meta.rotationDeg % 360) + 360) % 360
+                val exifOrient = when (normDeg) {
                     90 -> ExifInterface.ORIENTATION_ROTATE_90
                     180 -> ExifInterface.ORIENTATION_ROTATE_180
                     270 -> ExifInterface.ORIENTATION_ROTATE_270

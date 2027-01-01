@@ -220,11 +220,16 @@ object BurstSpoolQueue {
                 return
             }
 
-            // Merge remaining frames, dropping severely blurry frames (< 45% of sharpest reference).
+            // Merge remaining frames, dropping severely blurry frames (< 45% of sharpest reference),
+            // while keeping a floor of at least 2 frames in a multi-frame burst so dark scenes never
+            // collapse unnecessarily to a single noisy frame.
             val minSharpAccept = bestSharp * 0.45f
+            val secondBestIdx = job.frames.indices
+                .filter { it != refIdx }
+                .maxByOrNull { scores[it] } ?: -1
             for (i in job.frames.indices) {
                 if (i == refIdx) continue
-                if (bestSharp > 0f && scores[i] < minSharpAccept) {
+                if (bestSharp > 0f && scores[i] < minSharpAccept && i != secondBestIdx) {
                     Log.i(TAG, "Job ${job.id}: dropped blurry frame $i (%.1f < %.1f)".format(scores[i], minSharpAccept))
                     continue
                 }

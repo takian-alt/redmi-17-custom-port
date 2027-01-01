@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
                     onEvChange = viewModel::setEvIndex,
                     onTapFocus = viewModel::tapToFocus,
                     onDismissError = viewModel::clearError,
+                    onCenterLumaSample = viewModel::onPreviewCenterLuma,
                 )
             }
         }
