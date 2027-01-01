@@ -135,7 +135,22 @@ class AutoSceneController {
             0f
         }
 
-        val highlightEvBias = 0f
+        val highlightEvBias = if (AutoSceneFlags.ENABLE_AUTO_HISTOGRAM_GUARD &&
+            manualEvIndex == 0 && !isManualNight && histogram != null
+        ) {
+            val clipPct = sanitize(histogram.clippedPct, 0f, 100f, 0f)
+            val meanLuma = sanitize(histogram.meanLuma, 0f, 1f, 0f)
+            // Guard: only pull down when >1.5% clipped AND scene is bright indoor/daylight (>= 0.22),
+            // so night scenes are never darkened for a single bright bulb or streetlamp.
+            if (clipPct > 1.5f && meanLuma >= 0.22f && meanLuma <= 0.85f) {
+                val t = ((clipPct - 1.5f) / 6.5f).coerceIn(0f, 1f)
+                sanitize(-(0.30f + 0.20f * t), -0.50f, 0.0f, 0f)
+            } else {
+                0f
+            }
+        } else {
+            0f
+        }
         val isSteady = false
         val burstFrameDelta = 0
         val autoNightShutterMs = 0
