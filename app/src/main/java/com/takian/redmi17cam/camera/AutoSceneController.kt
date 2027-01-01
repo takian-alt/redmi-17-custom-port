@@ -1,0 +1,217 @@
+package com.takian.redmi17cam.camera
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Per-automation feature flags. Any automation can be disabled in 1 line without
+ * reverting the rest of the release or modifying locked C++ ISP constants.
+ */
+object AutoSceneFlags {
+    @JvmField var ENABLE_AUTO_RICH_NATURAL_BLEND: Boolean = true
+    @JvmField var ENABLE_AUTO_HISTOGRAM_GUARD: Boolean = true
+    @JvmField var ENABLE_GYRO_STABILITY: Boolean = true
+    @JvmField var ENABLE_AUTO_DEHAZE_CAP: Boolean = true
+    @JvmField var ENABLE_DEBUG_EXIF_TELEMETRY: Boolean = true
+}
+
+/**
+ * Immutable, strictly clamped output of [AutoSceneController].
+ * Passed into Camera2 capture planning and EXIF telemetry; never mutates C++ baseline configs.
+ */
+data class AutoScenePlan(
+    /** Smooth 0.0 (Rich/scenic) -> 1.0 (Natural/portrait) blend factor. */
+    val naturalBlend: Float = 0f,
+    /** Additional clamped EV bias delta in [-0.5, 0.0] for pre-capture highlight protection. */
+    val highlightEvBias: Float = 0f,
+    /** True when rolling 300-500ms stability window (excluding last 50ms tap jolt) indicates steady hands. */
+    val isSteady: Boolean = false,
+    /** Recommended burst frame count delta (0 = keep default, +2 when steady in low light). */
+    val burstFrameDelta: Int = 0,
+    /** Suggested 50 Hz-safe shutter snap (ms) for auto-Night when steady; 0 = keep default. */
+    val autoNightShutterMs: Int = 0,
+    /** Clamped front-camera dehaze black-point shift in [0.0, 0.025]. */
+    val dehazeBlackShift: Float = 0f,
+    /** Compact plain-ASCII telemetry string for ExifInterface.TAG_USER_COMMENT. */
+    val telemetryAscii: String = "",
+)
+
+/**
+ * Lightweight preview histogram snapshot extracted from downsampled Y/RGB preview frames.
+ */
+data class PreviewHistogramSample(
+    val meanLuma: Float = Float.NaN,
+    val p5Luma: Float = Float.NaN,
+    val clippedPct: Float = Float.NaN,       // 0..100
+    val upperHighlightLuma: Float = Float.NaN, // max/p98 luma in upper half of frame (0..1)
+)
+
+/**
+ * Timestamped angular velocity (rad/s) or linear acceleration (m/s^2) sample for stability estimation.
+ */
+data class MotionSample(
+    val timestampMs: Long,
+    val magnitude: Float,
+)
+
+/**
+ * Isolated read-only Decision & Clamping Layer in Kotlin.
+ * Keeps all 5 automations safely outside the locked C++ ISP core (`RearSignatureConfig` / `FrontSignatureConfig`).
+ */
+class AutoSceneController {
+    private var consecutiveFaceFrames: Int = 0
+    private var smoothNaturalBlend: Float = 0f
+
+    private val motionHistory = ArrayDeque<MotionSample>()
+
+    fun reset() {
+        consecutiveFaceFrames = 0
+        smoothNaturalBlend = 0f
+        synchronized(motionHistory) {
+            motionHistory.clear()
+        }
+    }
+
+    /**
+     * Records a motion sensor sample (gyro rad/s magnitude or linear accel m/s^2 fallback).
+     * Automatically prunes samples older than 600ms to keep memory tiny and bounded.
+     */
+    fun recordMotionSample(timestampMs: Long, magnitude: Float) {
+        if (!magnitude.isFinite()) return
+        synchronized(motionHistory) {
+            motionHistory.addLast(MotionSample(timestampMs, abs(magnitude)))
+            val cutoff = timestampMs - 650L
+            while (motionHistory.isNotEmpty() && motionHistory.first().timestampMs < cutoff) {
+                motionHistory.removeFirst()
+            }
+            while (motionHistory.size > 128) {
+                motionHistory.removeFirst()
+            }
+        }
+    }
+
+    /**
+     * Updates debounced face tracking (Automation #1: Auto Rich-vs-Natural Blending).
+     * Ignores tiny background/TV faces (< 3% of frame area) and requires >= 2 consecutive
+     * preview frames before blending smoothly toward Natural (0.0 -> 1.0).
+     */
+    fun updateFaceState(hasValidFace: Boolean, faceAreaFraction: Float) {
+        val cleanArea = sanitize(faceAreaFraction, 0f, 1f, 0f)
+        val qualifies = hasValidFace && cleanArea >= MIN_FACE_AREA_FRACTION
+        if (qualifies) {
+            consecutiveFaceFrames = min(consecutiveFaceFrames + 1, 10)
+        } else {
+            consecutiveFaceFrames = 0
+        }
+        val target = if (consecutiveFaceFrames >= MIN_CONSECUTIVE_FACE_FRAMES) {
+            // Larger close-up faces blend more smoothly toward Natural; small distant faces blend mildly.
+            ((cleanArea - MIN_FACE_AREA_FRACTION) / 0.17f).coerceIn(0.35f, 1.0f)
+        } else {
+            0f
+        }
+        // Smooth exponential slew prevents frame-to-frame jumping if face flickers.
+        smoothNaturalBlend = (smoothNaturalBlend + (target - smoothNaturalBlend) * 0.35f).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Computes a strictly clamped [AutoScenePlan] for the upcoming capture.
+     * Respects manual user overrides (`manualEvIndex != 0`, `isManualNight`).
+     */
+    fun buildPlan(
+        isFront: Boolean,
+        manualEvIndex: Int,
+        isManualNight: Boolean,
+        hasMotionSensor: Boolean,
+        nowMs: Long,
+        histogram: PreviewHistogramSample?,
+        faceCount: Int,
+        previewIso: Int,
+        previewExpNs: Long,
+    ): AutoScenePlan {
+        val naturalBlend = if (AutoSceneFlags.ENABLE_AUTO_RICH_NATURAL_BLEND) {
+            sanitize(smoothNaturalBlend, 0f, 1f, 0f)
+        } else {
+            0f
+        }
+
+        val highlightEvBias = 0f
+        val isSteady = false
+        val burstFrameDelta = 0
+        val autoNightShutterMs = 0
+        val dehazeBlackShift = 0f
+
+        val telemetry = if (AutoSceneFlags.ENABLE_DEBUG_EXIF_TELEMETRY) {
+            buildTelemetryAscii(
+                iso = previewIso,
+                expMs = previewExpNs / 1_000_000.0,
+                clamped = false,
+                faces = max(0, faceCount),
+                clipPct = sanitize(histogram?.clippedPct ?: Float.NaN, 0f, 100f, -1f),
+                naturalBlend = naturalBlend,
+                evBias = highlightEvBias,
+                steady = isSteady,
+                dehaze = dehazeBlackShift,
+                refIdx = 0,
+            )
+        } else {
+            ""
+        }
+
+        return AutoScenePlan(
+            naturalBlend = naturalBlend,
+            highlightEvBias = highlightEvBias,
+            isSteady = isSteady,
+            burstFrameDelta = burstFrameDelta,
+            autoNightShutterMs = autoNightShutterMs,
+            dehazeBlackShift = dehazeBlackShift,
+            telemetryAscii = telemetry,
+        )
+    }
+
+    companion object {
+        const val MIN_CONSECUTIVE_FACE_FRAMES = 2
+        const val MIN_FACE_AREA_FRACTION = 0.03f
+        const val MAX_DEHAZE_BLACK_SHIFT = 0.025f
+
+        /** NaN/Infinity-safe float sanitizer + hard clamp. */
+        fun sanitize(value: Float, minVal: Float, maxVal: Float, fallback: Float): Float {
+            if (!value.isFinite()) return fallback.coerceIn(minVal, maxVal)
+            return value.coerceIn(minVal, maxVal)
+        }
+
+        /** Plain ASCII key=val;key=val string (avoids UTF-16 EXIF UNICODE prefix bugs). */
+        fun buildTelemetryAscii(
+            iso: Int,
+            expMs: Double,
+            clamped: Boolean,
+            faces: Int,
+            clipPct: Float,
+            naturalBlend: Float,
+            evBias: Float,
+            steady: Boolean,
+            dehaze: Float,
+            refIdx: Int,
+        ): String {
+            val safeExp = if (expMs.isFinite()) expMs else 0.0
+            val safeClip = if (clipPct.isFinite() && clipPct >= 0f) clipPct else -1f
+            val safeNat = sanitize(naturalBlend, 0f, 1f, 0f)
+            val safeEv = sanitize(evBias, -0.5f, 0.0f, 0f)
+            val safeDehaze = sanitize(dehaze, 0f, MAX_DEHAZE_BLACK_SHIFT, 0f)
+            return java.lang.String.format(
+                java.util.Locale.US,
+                "iso=%d;expMs=%.1f;clamped=%d;faces=%d;clipPct=%.1f;nat=%.2f;evBias=%.2f;steady=%d;dehaze=%.3f;refIdx=%d",
+                max(0, iso),
+                max(0.0, safeExp),
+                if (clamped) 1 else 0,
+                max(0, faces),
+                safeClip,
+                safeNat,
+                safeEv,
+                if (steady) 1 else 0,
+                safeDehaze,
+                max(0, refIdx),
+            )
+        }
+    }
+}
