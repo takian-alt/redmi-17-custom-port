@@ -127,6 +127,7 @@ class Camera2BurstController(
     private var lastRequestedManualExpNs: Long = 0L
     private var lastRequestedManualIso: Int = 0
     @Volatile private var frontManualHalClamped: Boolean = false
+    private var activeBurstClamped: Boolean = false
 
     // Watchdog prevents hanging forever if MediaTek HAL drops burst frames under backpressure.
     private var burstWatchdog: Runnable? = null
@@ -568,6 +569,7 @@ class Camera2BurstController(
         activeBurstExpected = numFrames
         activeBurstReceived = 0
         activeBurstFailedCount = 0
+        activeBurstClamped = false
         activeBurstMeta = CameraCharacteristicsHelper.buildFrameMeta(
             profile = profile,
             result = latestPreviewResult,
@@ -648,6 +650,7 @@ class Camera2BurstController(
                             val isoClamped = actualIso > 0 && actualIso < (lastRequestedManualIso * 0.72).toInt()
                             if (expClamped || isoClamped) {
                                 frontManualHalClamped = true
+                                activeBurstClamped = true
                                 Log.w(TAG, "Front HAL silently clamped manual AE: req=${lastRequestedManualExpNs/1_000_000}ms/ISO$lastRequestedManualIso got=${actualExp/1_000_000}ms/ISO$actualIso — falling back to AE_ON+maxEV")
                             }
                             lastRequestedManualExpNs = 0L
@@ -714,7 +717,7 @@ class Camera2BurstController(
             ?: bestBurstResult
             ?: burstResultsByTimestamp.values.firstOrNull()
             ?: latestPreviewResult
-        val finishedMeta = CameraCharacteristicsHelper.buildFrameMeta(
+        val baseMeta = CameraCharacteristicsHelper.buildFrameMeta(
             profile = profile,
             result = chosenResult,
             deviceRotationDeg = activeBurstRotationDeg,
@@ -723,10 +726,18 @@ class Camera2BurstController(
             highlightGuard = activeBurstHighlightGuard,
             detailPreset = activeBurstDetailPreset,
             zoomRatio = activeBurstZoomRatio,
-        ).copy(
+        )
+        val actualTelemetry = AutoSceneController.patchTelemetryActuals(
+            telemetry = activeAutoPlan.telemetryAscii,
+            actualIso = chosenResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: baseMeta.iso,
+            actualExpNs = chosenResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: baseMeta.exposureTimeNs,
+            clamped = activeBurstClamped,
+            refIdx = 0,
+        )
+        val finishedMeta = baseMeta.copy(
             naturalBlend = activeAutoPlan.naturalBlend,
             dehazeBlackShift = activeAutoPlan.dehazeBlackShift,
-            telemetryComment = activeAutoPlan.telemetryAscii,
+            telemetryComment = actualTelemetry,
         )
         val jobId = activeBurstJobId
         val finishedMode = activeBurstMode

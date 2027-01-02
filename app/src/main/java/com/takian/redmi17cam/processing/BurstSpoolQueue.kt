@@ -201,7 +201,8 @@ object BurstSpoolQueue {
                 val prevComment = meta.telemetryComment
                 val prevNat = meta.naturalBlend
                 val prevDehaze = meta.dehazeBlackShift
-                meta = CameraCharacteristicsHelper.buildFrameMeta(
+                val prevClamped = prevComment.contains("clamped=1")
+                val rebuilt = CameraCharacteristicsHelper.buildFrameMeta(
                     profile = job.cameraProfile,
                     result = refResult,
                     deviceRotationDeg = meta.rotationDeg,
@@ -210,15 +211,18 @@ object BurstSpoolQueue {
                     highlightGuard = meta.highlightGuard,
                     detailPreset = meta.detailPreset,
                     zoomRatio = meta.zoomRatio,
-                ).copy(
+                )
+                meta = rebuilt.copy(
                     rotationDeg = meta.rotationDeg,
                     naturalBlend = prevNat,
                     dehazeBlackShift = prevDehaze,
-                    telemetryComment = if (prevComment.isNotEmpty()) {
-                        prevComment.replace(Regex("refIdx=\\d+"), "refIdx=$refIdx")
-                    } else {
-                        ""
-                    },
+                    telemetryComment = com.takian.redmi17cam.camera.AutoSceneController.patchTelemetryActuals(
+                        telemetry = prevComment,
+                        actualIso = rebuilt.iso,
+                        actualExpNs = rebuilt.exposureTimeNs,
+                        clamped = prevClamped,
+                        refIdx = refIdx,
+                    ),
                 )
             }
             if (!readFileIntoBuffer(fRef.file, bufA, fRef.byteSize)) {

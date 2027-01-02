@@ -268,6 +268,27 @@ class AutoSceneController {
             return (baseBoost + (1.25 - baseBoost) * urbanT.toDouble()).coerceIn(1.2, 3.5)
         }
 
+        /**
+         * Overwrites preview-estimated iso/expMs/clamped/refIdx fields in an existing ASCII telemetry
+         * string with actual CaptureResult values from the burst / lucky reference frame.
+         */
+        fun patchTelemetryActuals(
+            telemetry: String,
+            actualIso: Int,
+            actualExpNs: Long,
+            clamped: Boolean,
+            refIdx: Int,
+        ): String {
+            if (telemetry.isEmpty()) return ""
+            val safeIso = max(0, actualIso)
+            val safeExpMs = max(0.0, actualExpNs / 1_000_000.0)
+            return telemetry
+                .replace(Regex("iso=\\d+"), "iso=$safeIso")
+                .replace(Regex("expMs=[0-9.]+"), java.lang.String.format(java.util.Locale.US, "expMs=%.1f", safeExpMs))
+                .replace(Regex("clamped=\\d+"), "clamped=${if (clamped) 1 else 0}")
+                .replace(Regex("refIdx=\\d+"), "refIdx=${max(0, refIdx)}")
+        }
+
         /** Plain ASCII key=val;key=val string (avoids UTF-16 EXIF UNICODE prefix bugs). */
         fun buildTelemetryAscii(
             iso: Int,
