@@ -1025,6 +1025,33 @@ class Camera2BurstController(
             }
         }
 
+        // Rear camera motion-aware shutter priority: evaluated BEFORE Auto-Night so moving/talking
+        // portraits never drop into 80ms slow shutter. Snap to clean 10ms multiples (10ms or 20ms)
+        // for 50 Hz LED anti-banding instead of 1/60s (16.7ms).
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && !profile.isFront && currentEvIndex == 0 && !flashRequested) {
+            val prevResult = latestPreviewResult
+            val faces = prevResult?.get(CaptureResult.STATISTICS_FACES)
+            val hasFace = faces != null && faces.isNotEmpty()
+            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val expRange = profile.exposureRangeNs
+            val isoRange = profile.isoRange
+            val faceMotionCap = hasFace && prevExp > 20_000_000L && prevIso in 50..1600
+            val unsteadyCap = motionSensor != null && !activeAutoPlan.isSteady && prevExp > 20_000_000L && prevIso in 50..1600
+            if ((faceMotionCap || unsteadyCap) && expRange != null && isoRange != null) {
+                val desiredExpNs = if (hasFace && prevIso <= 600) 10_000_000L else 20_000_000L
+                val targetExp = desiredExpNs.coerceIn(expRange.lower, expRange.upper)
+                val targetIso = ((prevExp.toDouble() * prevIso.toDouble()) / targetExp.toDouble())
+                    .roundToInt()
+                    .coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                return
+            }
+        }
+
         // Auto-Night steady-hand 50 Hz-safe shutter (60ms front / 80ms rear) routed through HAL clamp check.
         if (isBurst && targetMode == CaptureMode.HDR_PLUS && currentEvIndex == 0 && !flashRequested &&
             activeAutoPlan.autoNightShutterMs > 0 && !(profile.isFront && frontManualHalClamped)
@@ -1054,7 +1081,7 @@ class Camera2BurstController(
 
         // Front camera HDR+ low-light override: MediaTek AE caps shutter around ~1/30s in dim backlit
         // rooms, leaving faces ~1 EV darker than Stock. Smoothly lerp boost (1.0x -> 2.25x across ISO 350..900)
-        // and snap manual shutter to 10ms multiples (max 60ms) for 50 Hz anti-banding (zero LED flicker stripes).
+        // and snap manual shutter to 10ms multiples (max 60ms when steady, 20ms when unsteady) for 50 Hz anti-banding.
         // If MediaTek HAL previously clamped manual exposure, skip to AE_ON + max EV compensation fallback below.
         if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0 &&
             !flashRequested && !frontManualHalClamped
@@ -1074,7 +1101,8 @@ class Camera2BurstController(
             }
             val dimT = maxOf(isoT, lumaT, (isoT * 0.6f + expT * 0.4f).coerceIn(0f, 1f))
             if (dimT > 0.12f && expRange != null && isoRange != null && prevExp > 0L && prevIso > 0) {
-                val maxShutterNs = 60_000_000L // 60ms = clean 10ms multiple for 50 Hz power grid anti-banding
+                val steadyAllowed = (motionSensor == null) || activeAutoPlan.isSteady
+                val maxShutterNs = if (steadyAllowed) 60_000_000L else 20_000_000L // 10ms multiples for 50 Hz
                 val maxIso = 4800
                 val boostMul = 1.0 + 1.25 * dimT.toDouble() // smooth ramp 1.0x -> 2.25x (~+1.17 EV max)
                 val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
@@ -1093,29 +1121,6 @@ class Camera2BurstController(
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
                 builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
-                builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
-                return
-            }
-        }
-
-        // Rear camera motion-aware shutter priority: when a face is detected in normal/indoor light,
-        // cap shutter <= 1/60s (16.7ms) and raise ISO proportionally to eliminate talking/hand-motion blur.
-        if (isBurst && targetMode == CaptureMode.HDR_PLUS && !profile.isFront && currentEvIndex == 0 && !flashRequested) {
-            val prevResult = latestPreviewResult
-            val faces = prevResult?.get(CaptureResult.STATISTICS_FACES)
-            val hasFace = faces != null && faces.isNotEmpty()
-            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            val expRange = profile.exposureRangeNs
-            val isoRange = profile.isoRange
-            if (hasFace && prevExp > 16_700_000L && prevIso in 50..1600 && expRange != null && isoRange != null) {
-                val targetExp = 16_666_667L.coerceIn(expRange.lower, expRange.upper)
-                val targetIso = ((prevExp.toDouble() * prevIso.toDouble()) / targetExp.toDouble())
-                    .roundToInt()
-                    .coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
-                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
-                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
                 return
             }

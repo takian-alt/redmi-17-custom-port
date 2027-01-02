@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ComponentCallbacks2
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
@@ -100,6 +101,16 @@ class MainActivity : ComponentActivity() {
         orientationListener?.disable()
         viewModel.onPause()
         super.onPause()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            (event?.repeatCount ?: 0) == 0
+        ) {
+            viewModel.onShutterPressed(currentDisplayRotationDeg())
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     @Suppress("DEPRECATION")
