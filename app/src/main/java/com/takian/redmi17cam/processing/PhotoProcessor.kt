@@ -261,8 +261,9 @@ class PhotoProcessor(private val context: Context) {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             // Stream JPEG directly into MediaStore OutputStream (saves ~8 MiB peak RAM vs ByteArrayOutputStream).
-            resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            val out = resolver.openOutputStream(uri) ?: error("No output stream")
+            out.use {
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it)) { "JPEG write failed" }
             }
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
