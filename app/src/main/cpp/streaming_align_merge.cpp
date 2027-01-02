@@ -271,11 +271,32 @@ void wienerBlendTile32(const uint16_t* refPtr,
     const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
     const bool useSubpixel = (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f);
     float refBlk[8][8], altBlk[8][8], refDct[8][8], altDct[8][8], outBlk[8][8];
+    // Tiny 1 KB stack buffer holding green-channel (higher-SNR) Wiener shrinkage weights
+    // per 8x8 quadrant so R/B channels benefit from joint-channel green-guided shrinkage.
+    float gWeightAccum[2][2][8][8]{};
+    int gWeightCount[2][2]{};
 
+    // Process green sites first, then R/B sites using green-guided shrinkage weights.
+    int siteOrder[4];
+    int nG = 0, nRB = 0;
+    int rbSites[4];
     for (int cy = 0; cy < 2; ++cy) {
         for (int cx = 0; cx < 2; ++cx) {
             const int siteIdx = (cy << 1) | cx;
+            const int cIdx = bayerColorIndex(meta.cfa, tileX0 + cx, tileY0 + cy);
+            if (cIdx == 1 || cIdx == 2) siteOrder[nG++] = siteIdx;
+            else rbSites[nRB++] = siteIdx;
+        }
+    }
+    for (int i = 0; i < nRB; ++i) siteOrder[nG + i] = rbSites[i];
+
+    for (int ord = 0; ord < 4; ++ord) {
+        const int siteIdx = siteOrder[ord];
+        const int cx = siteIdx & 1;
+        const int cy = (siteIdx >> 1) & 1;
+        {
             const int colorIdx = bayerColorIndex(meta.cfa, tileX0 + cx, tileY0 + cy);
+            const bool isGreenSite = (colorIdx == 1 || colorIdx == 2);
             const float black = meta.blackLevel[siteIdx];
             const float range = std::max(1.f, meta.whiteLevel - black);
             const float sCoef = noise.s[colorIdx];
@@ -328,7 +349,9 @@ void wienerBlendTile32(const uint16_t* refPtr,
                     dct8x8Forward(altBlk, altDct);
 
                     // Orthonormal Wiener shrinkage: w->0 for noise (merge alt), w->1 for edge/ghost (keep ref).
-                    // Vectorized with ARM NEON (float32x4_t) on arm64-v8a.
+                    // For R/B sites, guide weights with the higher-SNR green average to eliminate false-color ghosts.
+                    const bool useGreenGuide = (!isGreenSite && gWeightCount[qy][qx] > 0);
+                    const float invGCount = useGreenGuide ? (1.f / static_cast<float>(gWeightCount[qy][qx])) : 0.f;
 #if defined(__ARM_NEON)
                     const float altDc0 = altDct[0][0];
                     const float refDc0 = refDct[0][0];
@@ -339,10 +362,18 @@ void wienerBlendTile32(const uint16_t* refPtr,
                             const float32x4_t vRef = vld1q_f32(&refDct[v][u]);
                             const float32x4_t vDiff = vsubq_f32(vAlt, vRef);
                             const float32x4_t vD2 = vmulq_f32(vDiff, vDiff);
-                            const float32x4_t vW = vdivq_f32(vD2, vaddq_f32(vD2, vDenom));
+                            float32x4_t vW = vdivq_f32(vD2, vaddq_f32(vD2, vDenom));
+                            if (isGreenSite) {
+                                const float32x4_t vPrev = vld1q_f32(&gWeightAccum[qy][qx][v][u]);
+                                vst1q_f32(&gWeightAccum[qy][qx][v][u], vaddq_f32(vPrev, vW));
+                            } else if (useGreenGuide) {
+                                const float32x4_t vGuide = vmulq_n_f32(vld1q_f32(&gWeightAccum[qy][qx][v][u]), invGCount);
+                                vW = vmulq_n_f32(vaddq_f32(vW, vGuide), 0.5f);
+                            }
                             vst1q_f32(&altDct[v][u], vmlaq_f32(vAlt, vW, vsubq_f32(vRef, vAlt)));
                         }
                     }
+                    if (isGreenSite) ++gWeightCount[qy][qx];
                     {
                         const float d0 = altDc0 - refDc0;
                         const float w0 = (d0 * d0) / (d0 * d0 + denomBase * 0.65f);
@@ -359,10 +390,17 @@ void wienerBlendTile32(const uint16_t* refPtr,
                             }
                             const float d = altDct[v][u] - refDct[v][u];
                             const float d2 = d * d;
-                            const float wShrink = d2 / (d2 + denomBase);
+                            float wShrink = d2 / (d2 + denomBase);
+                            if (isGreenSite) {
+                                gWeightAccum[qy][qx][v][u] += wShrink;
+                            } else if (useGreenGuide) {
+                                const float wGuide = gWeightAccum[qy][qx][v][u] * invGCount;
+                                wShrink = 0.5f * (wShrink + wGuide);
+                            }
                             altDct[v][u] = altDct[v][u] + wShrink * (refDct[v][u] - altDct[v][u]);
                         }
                     }
+                    if (isGreenSite) ++gWeightCount[qy][qx];
 #endif
 
                     dct8x8Inverse(altDct, outBlk);
@@ -456,6 +494,7 @@ float computeRawSharpness(const uint8_t* rawBytes,
 
     double sum = 0.0;
     double sq = 0.0;
+    double intenSum = 0.0;
     int64_t cnt = 0;
     for (int32_t y = y0 + 2; y < y1 - 2; y += 6) {
         for (int32_t x = x0 + 2; x < x1 - 2; x += 6) {
@@ -467,13 +506,16 @@ float computeRawSharpness(const uint8_t* rawBytes,
             const double lap = 4.0 * c - l - r - u - d;
             sum += lap;
             sq += lap * lap;
+            intenSum += c;
             ++cnt;
         }
     }
     if (cnt < 16) return 0.f;
     const double mean = sum / static_cast<double>(cnt);
     const double var = std::max(0.0, sq / static_cast<double>(cnt) - mean * mean);
-    return static_cast<float>(var);
+    // Noise-normalized sharpness prevents brighter/noisier frames from outranking genuinely sharper frames.
+    const double meanInten = std::max(64.0, intenSum / static_cast<double>(cnt));
+    return static_cast<float>(var / meanInten * 256.0);
 }
 
 void StreamingAlignMerge::precomputeWindow() {
