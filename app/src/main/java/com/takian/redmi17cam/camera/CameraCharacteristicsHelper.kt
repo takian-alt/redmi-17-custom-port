@@ -409,12 +409,12 @@ object CameraCharacteristicsHelper {
     }
 
     private fun computeJpegOrientation(sensorOrientation: Int, deviceRotationDeg: Int, isFront: Boolean): Int {
-        // PhotoProcessor rotates before mirroring horizontally, so both front and back use
-        // (sensorOrientation - deviceRotationDeg + 360) % 360.
+        // OrientationEventListener reports clockwise physical device angle (0/90/180/270).
+        // Rear uses (sensor + device) % 360; front (rotated before horizontal mirror) uses (sensor - device + 360) % 360.
         return if (isFront) {
             (sensorOrientation - deviceRotationDeg + 360) % 360
         } else {
-            (sensorOrientation - deviceRotationDeg + 360) % 360
+            (sensorOrientation + deviceRotationDeg) % 360
         }
     }
 

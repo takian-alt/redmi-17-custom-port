@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ComponentCallbacks2
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -21,6 +22,8 @@ import com.takian.redmi17cam.ui.CameraViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: CameraViewModel by viewModels()
+    @Volatile private var physicalRotationDeg: Int = 0
+    private var orientationListener: OrientationEventListener? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -31,6 +34,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // Track hardware physical orientation (0/90/180/270) with 45-degree hysteresis so landscape
+        // captures rotate accurately even when HyperOS auto-rotate is turned off.
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val snapped = ((orientation + 45) / 90 * 90) % 360
+                if (snapped != physicalRotationDeg) {
+                    physicalRotationDeg = snapped
+                }
+            }
+        }
 
         val granted = ContextCompat.checkSelfPermission(
             this, Manifest.permission.CAMERA
@@ -77,10 +92,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        orientationListener?.takeIf { it.canDetectOrientation() }?.enable()
         viewModel.onResume()
     }
 
     override fun onPause() {
+        orientationListener?.disable()
         viewModel.onPause()
         super.onPause()
     }
@@ -94,6 +111,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun currentDisplayRotationDeg(): Int {
+        if (orientationListener?.canDetectOrientation() == true) {
+            return physicalRotationDeg
+        }
         val rot = display?.rotation ?: Surface.ROTATION_0
         return when (rot) {
             Surface.ROTATION_90 -> 90
