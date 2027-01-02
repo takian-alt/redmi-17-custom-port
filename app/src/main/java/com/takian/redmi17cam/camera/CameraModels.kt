@@ -29,6 +29,7 @@ enum class FocusModeOption(val label: String) {
     AUTO("AF"),
     MACRO("Macro"),
     LOCK("AF-L"),
+    INFINITY("∞"),
 }
 
 enum class DetailPreset(val id: Int, val label: String) {
@@ -153,6 +154,7 @@ data class CameraUiState(
     val statusMessage: String = "",
     val lastSavedUri: Uri? = null,
     val lastStats: IspStats? = null,
+    val previewIso: Int = 0,
     val errorMessage: String? = null,
     val showSettingsSheet: Boolean = false,
 )

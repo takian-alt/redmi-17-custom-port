@@ -62,6 +62,7 @@ class Camera2BurstController(
         )
         fun onBurstError(message: String)
         fun onError(message: String)
+        fun onPreviewIsoUpdated(iso: Int) {}
     }
 
     private val appContext = context.applicationContext
@@ -97,6 +98,8 @@ class Camera2BurstController(
     private var previewSurfaceTexture: SurfaceTexture? = null
 
     @Volatile private var latestPreviewResult: TotalCaptureResult? = null
+    private var lastReportedIso: Int = 0
+    private var lastIsoReportMs: Long = 0L
     private var currentEvIndex: Int = 0
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentFocusMode: FocusModeOption = FocusModeOption.AUTO
@@ -215,6 +218,8 @@ class Camera2BurstController(
         frontManualHalClamped = false
         lastRequestedManualExpNs = 0L
         lastRequestedManualIso = 0
+        lastReportedIso = 0
+        lastIsoReportMs = 0L
         activeProfile = profile
         previewSurfaceTexture = surfaceTexture
         surfaceTexture.setDefaultBufferSize(profile.previewSize.width, profile.previewSize.height)
@@ -325,7 +330,7 @@ class Camera2BurstController(
             val session = captureSession ?: return@post
             val pSurface = previewSurface ?: return@post
             val profile = activeProfile ?: return@post
-            if (!profile.hasAutoFocus || profile.maxAfRegions <= 0) return@post
+            if (!profile.hasAutoFocus || profile.maxAfRegions <= 0 || currentFocusMode == FocusModeOption.INFINITY) return@post
 
             val rect = computeMeteringRect(profile.activeArray, profile.sensorOrientation, normX, normY)
             val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
@@ -354,6 +359,7 @@ class Camera2BurstController(
                             result: TotalCaptureResult,
                         ) {
                             latestPreviewResult = result
+                            maybeNotifyPreviewIso(result)
                         }
                     },
                     handler
@@ -426,6 +432,7 @@ class Camera2BurstController(
                         result: TotalCaptureResult,
                     ) {
                         latestPreviewResult = result
+                        maybeNotifyPreviewIso(result)
                         if (flashPrecaptureActive) {
                             onFlashPrecaptureResultLocked(result)
                         }
@@ -436,6 +443,33 @@ class Camera2BurstController(
         } catch (e: Exception) {
             Log.w(TAG, "updateRepeatingPreview failed", e)
         }
+    }
+
+    private fun maybeNotifyPreviewIso(result: TotalCaptureResult) {
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+        val now = android.os.SystemClock.uptimeMillis()
+        val crossedHigh = (iso > 2400) != (lastReportedIso > 2400)
+        if (crossedHigh || now - lastIsoReportMs >= 500L) {
+            lastReportedIso = iso
+            lastIsoReportMs = now
+            listener.onPreviewIsoUpdated(iso)
+        }
+    }
+
+    private fun shouldNightFallbackToInfinity(
+        targetMode: CaptureMode,
+        profile: CameraDeviceProfile,
+        prevResult: TotalCaptureResult?,
+    ): Boolean {
+        if (targetMode != CaptureMode.NIGHT || !profile.hasAutoFocus || currentFocusMode != FocusModeOption.AUTO) {
+            return false
+        }
+        val res = prevResult ?: return false
+        val afState = res.get(CaptureResult.CONTROL_AF_STATE)
+        val prevIso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+        val afHunted = (afState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
+            afState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+        return afHunted && prevIso >= 3200
     }
 
     private fun resetWatchdog() {
@@ -540,6 +574,7 @@ class Camera2BurstController(
                                         result: TotalCaptureResult,
                                     ) {
                                         latestPreviewResult = result
+                                        maybeNotifyPreviewIso(result)
                                         if (flashPrecaptureActive) {
                                             val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
                                             if (aeState == CameraMetadata.CONTROL_AE_STATE_PRECAPTURE) {
@@ -580,7 +615,11 @@ class Camera2BurstController(
             }
 
             // Wait briefly (max 350ms) for AF lock/settle, then run flash AE precapture if needed.
-            if (profile.hasAutoFocus && currentFocusMode != FocusModeOption.LOCK && !isAfSettled(latestPreviewResult)) {
+            // Skip waiting when locked, at optical infinity (∞), or on dark-Night AF-hunt infinity fallback.
+            val skipAfWait = currentFocusMode == FocusModeOption.LOCK ||
+                currentFocusMode == FocusModeOption.INFINITY ||
+                shouldNightFallbackToInfinity(mode, profile, latestPreviewResult)
+            if (profile.hasAutoFocus && !skipAfWait && !isAfSettled(latestPreviewResult)) {
                 val deadlineMs = System.currentTimeMillis() + AF_SETTLE_TIMEOUT_MS
                 val poll = object : Runnable {
                     override fun run() {
@@ -1151,12 +1190,21 @@ class Camera2BurstController(
 
         // Focus mode (Front camera on Redmi 17 is fixed-focus!).
         if (profile.hasAutoFocus) {
-            val afMode = when (currentFocusMode) {
-                FocusModeOption.MACRO -> if (profile.hasMacroFocus) CameraMetadata.CONTROL_AF_MODE_MACRO else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                FocusModeOption.LOCK -> CameraMetadata.CONTROL_AF_MODE_AUTO
-                FocusModeOption.AUTO -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            if (currentFocusMode == FocusModeOption.INFINITY ||
+                (isBurst && shouldNightFallbackToInfinity(targetMode, profile, latestPreviewResult))
+            ) {
+                // Optical infinity lock (0.0 diopters) — defeats dark-alley contrast/PD AF hunting in Night mode.
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0.0f)
+            } else {
+                val afMode = when (currentFocusMode) {
+                    FocusModeOption.MACRO -> if (profile.hasMacroFocus) CameraMetadata.CONTROL_AF_MODE_MACRO else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    FocusModeOption.LOCK -> CameraMetadata.CONTROL_AF_MODE_AUTO
+                    FocusModeOption.INFINITY -> CameraMetadata.CONTROL_AF_MODE_OFF
+                    FocusModeOption.AUTO -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
+                builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             }
-            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
         } else {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
         }

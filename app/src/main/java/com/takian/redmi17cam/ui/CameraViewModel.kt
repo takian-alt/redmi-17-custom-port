@@ -100,7 +100,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
 
     fun toggleCamera() {
         val targetFront = !_uiState.value.isFrontCamera
-        _uiState.update { it.copy(isFrontCamera = targetFront, zoomRatio = 1.0f, errorMessage = null) }
+        _uiState.update { it.copy(isFrontCamera = targetFront, zoomRatio = 1.0f, previewIso = 0, errorMessage = null) }
         controller.setZoomRatio(1.0f)
         surfaceTexture?.let { controller.openCamera(it, targetFront) }
     }
@@ -134,7 +134,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         val next = when (state.focusMode) {
             FocusModeOption.AUTO -> if (state.hasMacroFocus) FocusModeOption.MACRO else FocusModeOption.LOCK
             FocusModeOption.MACRO -> FocusModeOption.LOCK
-            FocusModeOption.LOCK -> FocusModeOption.AUTO
+            FocusModeOption.LOCK -> FocusModeOption.INFINITY
+            FocusModeOption.INFINITY -> FocusModeOption.AUTO
         }
         controller.setFocusMode(next)
         _uiState.update { it.copy(focusMode = next) }
@@ -290,6 +291,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
                 evIndex = it.evIndex.coerceIn(profile.aeCompRange.lower, profile.aeCompRange.upper),
                 errorMessage = null,
             )
+        }
+    }
+
+    override fun onPreviewIsoUpdated(iso: Int) {
+        _uiState.update { state ->
+            if (state.previewIso == iso) state else state.copy(previewIso = iso)
         }
     }
 

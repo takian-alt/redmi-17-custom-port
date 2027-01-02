@@ -507,6 +507,35 @@ fun CameraScreen(
                             }
                     }
 
+                    // Subtle non-blocking Night-mode hint pill when HDR+ preview ISO > 2400 (Finding N2).
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.captureMode == CaptureMode.HDR_PLUS &&
+                            state.previewIso > 2400 &&
+                            !state.isCapturing &&
+                            state.statusMessage.isEmpty(),
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 48.dp)
+                    ) {
+                        Surface(
+                            color = GlassBg,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .border(1.dp, AccentAmber.copy(alpha = 0.7f), RoundedCornerShape(50))
+                                .clickable { onSelectMode(CaptureMode.NIGHT) }
+                        ) {
+                            Text(
+                                text = "Low light · Try Night",
+                                color = AccentAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
                     // Status chip during burst / processing / saved (sits above zoom pills!)
                     androidx.compose.animation.AnimatedVisibility(
                         visible = state.statusMessage.isNotEmpty(),
