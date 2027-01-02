@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity() {
             // Ignore near-flat-on-table poses where roll angle is undefined.
             if (kotlin.math.abs(z) > 8.5f) return
             val deg = Math.toDegrees(kotlin.math.atan2(x.toDouble(), y.toDouble())).toFloat()
-            val snapped = ((deg + 45f) / 90f).toInt() * 90f
+            val snapped = kotlin.math.round(deg / 90f) * 90f
             val delta = (deg - snapped).coerceIn(-45f, 45f)
             levelTiltDeg = levelTiltDeg * 0.7f + delta * 0.3f
         }
