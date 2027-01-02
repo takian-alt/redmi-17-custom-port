@@ -46,6 +46,7 @@ data class SpooledBurstJob(
     val ultraHdrEnabled: Boolean,
     val saveDngEnabled: Boolean,
     val mirrorSelfie: Boolean = true,
+    val attempts: Int = 0,
 )
 
 data class ProcessingQueueState(
@@ -71,6 +72,7 @@ object BurstSpoolQueue {
     private const val MIN_FREE_BYTES_FOR_SPOOL = 220L * 1024L * 1024L
     const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
     private const val ORPHAN_STALE_MS = 24L * 60L * 60L * 1000L // 24h retention for unprocessed spools
+    private const val MAX_JOB_ATTEMPTS = 2 // Prevent poison-pill OOM crash loops across launches
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Redmi17HdrWorker").apply { priority = Thread.NORM_PRIORITY - 1 }
@@ -110,9 +112,12 @@ object BurstSpoolQueue {
             }
             if (availableCameras.isNotEmpty() && metaFile.exists()) {
                 val restored = loadPersistedJob(child, availableCameras)
-                if (restored != null) {
-                    Log.i(TAG, "Resuming interrupted RAW spool ${restored.id} (${restored.frames.size} frames)")
+                if (restored != null && restored.attempts < MAX_JOB_ATTEMPTS) {
+                    Log.i(TAG, "Resuming interrupted RAW spool ${restored.id} (attempt ${restored.attempts + 1}/$MAX_JOB_ATTEMPTS, ${restored.frames.size} frames)")
                     enqueueInternal(context, restored, persistMeta = false)
+                } else if (restored != null) {
+                    Log.w(TAG, "Dropping poisoned spool ${restored.id} after ${restored.attempts} failed attempts")
+                    runCatching { child.deleteRecursively() }
                 } else {
                     Log.w(TAG, "Deleting unreadable orphan spool ${child.name}")
                     runCatching { child.deleteRecursively() }
@@ -166,6 +171,7 @@ object BurstSpoolQueue {
             p["ultraHdr"] = job.ultraHdrEnabled.toString()
             p["saveDng"] = job.saveDngEnabled.toString()
             p["mirrorSelfie"] = job.mirrorSelfie.toString()
+            p["attempts"] = job.attempts.toString()
             p["width"] = m.width.toString()
             p["height"] = m.height.toString()
             p["cfaPattern"] = m.cfaPattern.toString()
@@ -286,6 +292,7 @@ object BurstSpoolQueue {
                 ultraHdrEnabled = p.getProperty("ultraHdr")?.toBooleanStrictOrNull() ?: false,
                 saveDngEnabled = p.getProperty("saveDng")?.toBooleanStrictOrNull() ?: false,
                 mirrorSelfie = p.getProperty("mirrorSelfie")?.toBooleanStrictOrNull() ?: true,
+                attempts = p.getProperty("attempts")?.toIntOrNull() ?: 0,
             )
         }.onFailure { e ->
             Log.w(TAG, "Failed loading persisted spool ${dir.name}", e)
@@ -336,6 +343,12 @@ object BurstSpoolQueue {
     }
 
     private fun processJob(job: SpooledBurstJob, processor: PhotoProcessor) {
+        // Persist incremented attempt count BEFORE allocating native/direct buffers so even a hard
+        // kernel OOM kill counts against MAX_JOB_ATTEMPTS and never loops on every launch!
+        val trackedJob = job.copy(attempts = job.attempts + 1)
+        if (job.dir.exists()) {
+            persistJobMeta(trackedJob)
+        }
         var handle = 0L
         try {
             if (job.frames.isEmpty()) {
