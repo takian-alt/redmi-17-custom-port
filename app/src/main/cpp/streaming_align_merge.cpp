@@ -1021,7 +1021,38 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                     continue;
                 }
 
-                const float meanL1 = (static_cast<float>(sad) / static_cast<float>(valid)) * scaleTo16_;
+                // For short-exposure HDR brackets, don't reject bright highlight tiles solely because
+                // the unclipped scaled short frame exceeds the clipped reference whiteLevel!
+                float meanL1 = (static_cast<float>(sad) / static_cast<float>(valid)) * scaleTo16_;
+                if (isShortBracket) {
+                    const float refClipL0 = meta_.blackLevel[0] + 0.94f * (meta_.whiteLevel - meta_.blackLevel[0]);
+                    int32_t hdrSad = 0, hdrValid = 0, clippedPx = 0;
+                    for (int32_t dy = 0; dy < 16; ++dy) {
+                        const int32_t rry = ry + dy;
+                        const int32_t ary = ry + l0Off.y + dy;
+                        if (rry < 0 || rry >= refPyr_.h0 || ary < 0 || ary >= refPyr_.h0) continue;
+                        const uint16_t* rp = refPyr_.l0.data() + static_cast<size_t>(rry) * refPyr_.w0;
+                        const uint16_t* ap = altPyr_.l0.data() + static_cast<size_t>(ary) * refPyr_.w0;
+                        for (int32_t dx = 0; dx < 16; ++dx) {
+                            const int32_t rrx = rx + dx;
+                            const int32_t arx = rx + l0Off.x + dx;
+                            if (rrx < 0 || rrx >= refPyr_.w0 || arx < 0 || arx >= refPyr_.w0) continue;
+                            const int32_t rv = rp[rrx];
+                            const int32_t av = ap[arx];
+                            if (rv >= refClipL0 && av > rv) {
+                                ++clippedPx;
+                            } else {
+                                hdrSad += std::abs(rv - av);
+                                ++hdrValid;
+                            }
+                        }
+                    }
+                    if (clippedPx > 0) {
+                        meanL1 = (hdrValid >= 32)
+                            ? (static_cast<float>(hdrSad) / static_cast<float>(hdrValid)) * scaleTo16_
+                            : 0.f; // Pure clipped highlight tile: accept short bracket for HDR recovery!
+                    }
+                }
                 uint32_t tw = 0;
                 if (meanL1 <= maxDist) {
                     const float normDist = std::max(1.f, (meanL1 - minDist) / std::max(1.f, factor) + 1.f);

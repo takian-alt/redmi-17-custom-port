@@ -1589,6 +1589,151 @@ void testNoGreyMidLumaSkinDesat() {
     CHECK(rb >= 45, "bright side-lit skin was desaturated into chalky grey!");
 }
 
+void testShortBracketFloatHdrRecovery() {
+    std::printf("Running testShortBracketFloatHdrRecovery...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::BGGR;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 100;
+    meta.isFront = true;
+
+    // Reference frame: midtones = 320, center sunlit sky clipped at 1023!
+    std::vector<uint16_t> ref(static_cast<size_t>(w) * h, 320);
+    // Short -1.0 EV bracket (0.5x exposure): midtones = 192 (64 + 128), true sky unclipped = 800 (scaled -> ~1536 > 1023!).
+    std::vector<uint16_t> shortFrame(static_cast<size_t>(w) * h, 192);
+    for (int y = 96; y < 160; ++y) {
+        for (int x = 96; x < 160; ++x) {
+            ref[static_cast<size_t>(y) * w + x] = 1023;
+            shortFrame[static_cast<size_t>(y) * w + x] = 800;
+        }
+    }
+
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::HDR_PLUS, ColorProfile::SIGNATURE),
+          "short bracket init failed");
+    CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(shortFrame.data()), w * 2, 2, 2.0f),
+          "short bracket accumulate failed");
+    const auto merged = merger.finalize();
+    const auto& hdr = merger.hdrHighlightMap();
+    CHECK(!hdr.empty() && merger.hdrMapWidth() > 0, "expected non-empty over-range HDR highlight map!");
+    if (hdr.empty() || merger.hdrMapWidth() <= 0) return;
+
+    const int hx = (w / 2) >> 2;
+    const int hy = (h / 2) >> 2;
+    const float peakRatio = hdr[static_cast<size_t>(hy) * merger.hdrMapWidth() + hx];
+    const uint16_t dngPx = merged[static_cast<size_t>(h / 2) * w + (w / 2)];
+    std::printf("  Short-bracket HDR ratio=%.2fx (dngPx=%u <= 1023)\n", peakRatio, dngPx);
+    CHECK(peakRatio > 1.10f, "expected recovered over-range HDR highlight ratio > 1.10x");
+    CHECK(dngPx <= 1023u, "merged DNG pixel must stay clamped <= whiteLevel!");
+}
+
+void testBacklitFaceLiftNoSkyHalo() {
+    std::printf("Running testBacklitFaceLiftNoSkyHalo...\n");
+    constexpr int w = 256, h = 256;
+    for (bool isFront : {true, false}) {
+        FrameMetadata meta;
+        meta.width = w; meta.height = h;
+        meta.cfa = isFront ? CfaPattern::BGGR : CfaPattern::RGGB;
+        meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+        meta.whiteLevel = 1023.f;
+        meta.wbGains[0] = 1.f; meta.wbGains[1] = 1.f; meta.wbGains[2] = 1.f; meta.wbGains[3] = 1.f;
+        meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+        meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+        meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+        meta.isFront = isFront;
+
+        std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const bool inFace = (x >= 96 && x <= 160 && y >= 96 && y <= 160);
+                const float lin = inFace ? 0.16f : 0.72f;
+                bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(64.f + lin * 959.f));
+            }
+        }
+
+        BurstStats st;
+        std::vector<uint8_t> rgbNo(static_cast<size_t>(w) * h * 3);
+        std::vector<uint8_t> rgbYes(static_cast<size_t>(w) * h * 3);
+        meta.hasFace = false;
+        CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                           rgbNo.data(), nullptr, 0, 0, st), "halo no-face failed");
+        meta.hasFace = true;
+        meta.faceRect[0] = 0.375f; meta.faceRect[1] = 0.375f;
+        meta.faceRect[2] = 0.625f; meta.faceRect[3] = 0.625f;
+        CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                           rgbYes.data(), nullptr, 0, 0, st), "halo with-face failed");
+
+        auto lumaAt = [&](const std::vector<uint8_t>& rgb, int x, int y) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            return 0.2126 * rgb[i] + 0.7152 * rgb[i + 1] + 0.0722 * rgb[i + 2];
+        };
+        const double dFace = lumaAt(rgbYes, 128, 128) - lumaAt(rgbNo, 128, 128);
+        const double dSky = lumaAt(rgbYes, 128, 86) - lumaAt(rgbNo, 128, 86);
+        std::printf("  Edge-aware face lift (%s): dFace=+%.1f LSB, dSky=+%.1f LSB\n",
+                    isFront ? "FRONT" : "REAR", dFace, dSky);
+        CHECK(dFace >= 3.0, "expected backlit face lift on both lenses!");
+        CHECK(dSky <= 3.0, "bright oval halo bled into adjacent sky!");
+    }
+}
+
+void testPurpleFringeHighlightGuard() {
+    std::printf("Running testPurpleFringeHighlightGuard...\n");
+    constexpr int w = 128, h = 128;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.f; meta.wbGains[1] = 1.f; meta.wbGains[2] = 1.f; meta.wbGains[3] = 1.f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+
+    // Bright white sky slit at y=60..63 with a violet/purple CA fringe row right beside it at y=64..65.
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h, 260);
+    for (int y = 60; y < 64; ++y) {
+        for (int x = 0; x < w; ++x) bayer[static_cast<size_t>(y) * w + x] = 1023;
+    }
+    for (int y = 64; y < 66; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            bayer[static_cast<size_t>(y) * w + x] = (c == 0 || c == 3) ? 720 : 260;
+        }
+    }
+
+    BurstStats st;
+    std::vector<uint8_t> rgbOff(static_cast<size_t>(w) * h * 3);
+    std::vector<uint8_t> rgbOn(static_cast<size_t>(w) * h * 3);
+    meta.highlightGuard = false;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbOff.data(), nullptr, 0, 0, st), "pf off failed");
+    meta.highlightGuard = true;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbOn.data(), nullptr, 0, 0, st), "pf on failed");
+
+    const size_t i = (static_cast<size_t>(64) * w + 64) * 3;
+    const int pOff = (rgbOff[i] + rgbOff[i + 2]) - 2 * rgbOff[i + 1];
+    const int pOn  = (rgbOn[i]  + rgbOn[i + 2])  - 2 * rgbOn[i + 1];
+    std::printf("  Purple fringe excess (R+B-2G): off=%d -> on=%d\n", pOff, pOn);
+    CHECK(pOn < pOff, "expected purple-fringe guard to reduce violet excess next to saturated highlight");
+}
+
+void testSceneLutPresetsAndBlend() {
+    std::printf("Running testSceneLutPresetsAndBlend...\n");
+    Lut3D lDay, lIn, lMix;
+    lDay.initScenePreset(0);
+    lIn.initScenePreset(1);
+    Lut3D::blend(lDay, lIn, 0.5f, lMix);
+    float r = 0.5f, g = 0.45f, b = 0.4f;
+    lMix.apply(r, g, b);
+    CHECK(r >= 0.f && r <= 1.f && g >= 0.f && g <= 1.f && b >= 0.f && b <= 1.f,
+          "blended scene LUT escaped [0,1] bounds");
+    std::printf("  Blended Daylight/Indoor LUT(0.50,0.45,0.40) -> (%.3f,%.3f,%.3f)\n", r, g, b);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1629,6 +1774,10 @@ int main(int argc, char** argv) {
     testNightDarkSkyNoLavender();
     testNightPedestrianGhostRejection();
     testNoGreyMidLumaSkinDesat();
+    testShortBracketFloatHdrRecovery();
+    testBacklitFaceLiftNoSkyHalo();
+    testPurpleFringeHighlightGuard();
+    testSceneLutPresetsAndBlend();
     if (runBench) {
         bench4kMemory();
     }
