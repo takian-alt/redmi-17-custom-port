@@ -505,7 +505,47 @@ class Camera2BurstController(
                 )
             }
 
-            // Wait briefly (max 400ms) for AF lock/settle before triggering the RAW burst.
+            val flashRequested = profile.hasFlash && currentFlashMode != FlashMode.OFF
+            val triggerFlashPrecaptureThenBurst = {
+                if (flashRequested) {
+                    val cam = cameraDevice
+                    val sess = captureSession
+                    val pSurf = previewSurface
+                    if (cam != null && sess != null && pSurf != null) {
+                        runCatching {
+                            val preBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(pSurf)
+                                applyBaseControls(this, profile, isBurst = false, targetMode = mode)
+                                set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                            }
+                            sess.capture(preBuilder.build(), null, handler)
+                        }
+                        val preDeadline = System.currentTimeMillis() + FLASH_PRECAPTURE_TIMEOUT_MS
+                        val prePoll = object : Runnable {
+                            override fun run() {
+                                if (!burstOrAfPending.get()) {
+                                    pendingAfRunnable = null
+                                    return
+                                }
+                                if (isAePrecaptureSettled(latestPreviewResult) || System.currentTimeMillis() >= preDeadline) {
+                                    pendingAfRunnable = null
+                                    startBurstNow()
+                                } else {
+                                    handler.postDelayed(this, 35L)
+                                }
+                            }
+                        }
+                        pendingAfRunnable = prePoll
+                        handler.postDelayed(prePoll, 35L)
+                    } else {
+                        startBurstNow()
+                    }
+                } else {
+                    startBurstNow()
+                }
+            }
+
+            // Wait briefly (max 350ms) for AF lock/settle, then run flash AE precapture if needed.
             if (profile.hasAutoFocus && currentFocusMode != FocusModeOption.LOCK && !isAfSettled(latestPreviewResult)) {
                 val deadlineMs = System.currentTimeMillis() + AF_SETTLE_TIMEOUT_MS
                 val poll = object : Runnable {
@@ -516,7 +556,7 @@ class Camera2BurstController(
                         }
                         if (isAfSettled(latestPreviewResult) || System.currentTimeMillis() >= deadlineMs) {
                             pendingAfRunnable = null
-                            startBurstNow()
+                            triggerFlashPrecaptureThenBurst()
                         } else {
                             handler.postDelayed(this, 35L)
                         }
@@ -525,7 +565,7 @@ class Camera2BurstController(
                 pendingAfRunnable = poll
                 handler.postDelayed(poll, 35L)
             } else {
-                startBurstNow()
+                triggerFlashPrecaptureThenBurst()
             }
         }
     }
@@ -551,6 +591,13 @@ class Camera2BurstController(
         val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
         val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
         return targetExp to targetIso
+    }
+
+    private fun isAePrecaptureSettled(result: TotalCaptureResult?): Boolean {
+        val state = result?.get(CaptureResult.CONTROL_AE_STATE) ?: return true
+        return state == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+            state == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED ||
+            state == CameraMetadata.CONTROL_AE_STATE_LOCKED
     }
 
     private fun isAfSettled(result: TotalCaptureResult?): Boolean {
@@ -625,7 +672,9 @@ class Camera2BurstController(
             motionSensor != null && !plan.isSteady && mode == CaptureMode.HDR_PLUS -> -2
             else -> 0
         }
+        val flashRequestedForBurst = profile.hasFlash && currentFlashMode != FlashMode.OFF
         val numFrames = when {
+            flashRequestedForBurst -> 1 // Single metered flash frame after AE precapture
             frameCountOverride in 2..12 -> frameCountOverride
             mode == CaptureMode.HDR_PLUS && isBrightDaylight -> 4 // High SNR in daylight -> 33% faster!
             profile.isFront -> (mode.defaultFrontFrames + motionFrameAdjust).coerceIn(3, 8)
@@ -1289,6 +1338,7 @@ class Camera2BurstController(
         private const val TAG = "Redmi17Cam"
         private const val BURST_WATCHDOG_MS = 2500L
         private const val AF_SETTLE_TIMEOUT_MS = 350L
+        private const val FLASH_PRECAPTURE_TIMEOUT_MS = 750L
         private const val TAP_FOCUS_RESET_MS = 4500L
     }
 }
