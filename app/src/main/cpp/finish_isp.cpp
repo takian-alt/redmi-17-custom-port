@@ -854,7 +854,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         const float maxCam = std::max({rCam, gCam, bCam});
                         const float desatRaw = smoothstep(0.82f, 1.05f, maxCam);
                         const float desatHdr = smoothstep(params.highlightKnee, params.highlightKnee + 0.36f, maxCh);
-                        const float lumaGate = smoothstep(0.28f, 0.55f, hiLuma);
+                        const float lumaGate = smoothstep(0.75f, 0.96f, hiLuma);
                         const float desat = std::max(desatRaw, desatHdr * lumaGate) * 0.95f;
                         // Preserve monotonic brightness during desaturation toward neutral white.
                         const float targetW = std::max(hiLuma, (rSdr + gSdr + bSdr) * (1.f / 3.f) * 0.98f);

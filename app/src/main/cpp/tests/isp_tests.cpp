@@ -1554,6 +1554,41 @@ void testNightPedestrianGhostRejection() {
     CHECK(meanPed <= 185.0, "walking pedestrian ghosted in NIGHT mode merge!");
 }
 
+void testNoGreyMidLumaSkinDesat() {
+    std::printf("Running testNoGreyMidLumaSkinDesat...\n");
+    constexpr int w = 128, h = 128;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::BGGR;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.40f; meta.wbGains[1] = 1.00f; meta.wbGains[2] = 1.00f; meta.wbGains[3] = 1.65f;
+    meta.isFront = true;
+    meta.highlightGuard = true;
+
+    // Bright side-lit warm skin (R high enough to cross highlightKnee, mid-luma 0.55-0.75).
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float wbInv = (c == 0) ? (1.f / 1.40f) : ((c == 3) ? (1.f / 1.65f) : 1.f);
+            const float lin = (c == 0) ? 0.62f : ((c == 3) ? 0.24f : 0.36f);
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + lin * wbInv * 959.f), 0L, 1023L));
+        }
+    }
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "side-lit skin finish failed");
+
+    const size_t i = (static_cast<size_t>(h / 2) * w + (w / 2)) * 3;
+    const int rb = static_cast<int>(rgb[i + 0]) - static_cast<int>(rgb[i + 2]);
+    std::printf("  Side-lit skin RGB=(%u,%u,%u) R-B=%d\n", rgb[i], rgb[i + 1], rgb[i + 2], rb);
+    CHECK(rb >= 45, "bright side-lit skin was desaturated into chalky grey!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1593,6 +1628,7 @@ int main(int argc, char** argv) {
     testHighlightMonotonicityRamp();
     testNightDarkSkyNoLavender();
     testNightPedestrianGhostRejection();
+    testNoGreyMidLumaSkinDesat();
     if (runBench) {
         bench4kMemory();
     }
