@@ -707,6 +707,184 @@ Offset2i StreamingAlignMerge::estimateGlobalShift(const AlignmentPyramid& refPyr
     return Offset2i{bx, by};
 }
 
+Similarity2D StreamingAlignMerge::estimateGlobalSimilarity(const AlignmentPyramid& refPyr,
+                                                           const AlignmentPyramid& altPyr,
+                                                           Offset2i initShift) const {
+    Similarity2D identity{};
+    identity.cx = 0.5f * static_cast<float>(refPyr.w0);
+    identity.cy = 0.5f * static_cast<float>(refPyr.h0);
+    identity.tx = static_cast<float>(initShift.x);
+    identity.ty = static_cast<float>(initShift.y);
+
+    if (refPyr.w0 < 96 || refPyr.h0 < 96) return identity;
+
+    // Sample up to 24 spatially distributed high-gradient patches in l0.
+    struct PatchObs { float px, py, dx, dy; };
+    std::vector<PatchObs> obs;
+    obs.reserve(24);
+    const int32_t marginX = std::max(16, refPyr.w0 / 12);
+    const int32_t marginY = std::max(16, refPyr.h0 / 12);
+    const int32_t stepX = std::max(24, (refPyr.w0 - 2 * marginX) / 6);
+    const int32_t stepY = std::max(24, (refPyr.h0 - 2 * marginY) / 4);
+    const int32_t searchR = 14; // +-14 px l0 = +-28 px full-res (> 1.5 deg wrist roll at corners!)
+
+    for (int32_t ry = marginY; ry + 16 < refPyr.h0 - marginY; ry += stepY) {
+        for (int32_t rx = marginX; rx + 16 < refPyr.w0 - marginX; rx += stepX) {
+            int64_t grad = 0;
+            for (int32_t py = 0; py < 16; py += 2) {
+                const uint16_t* row = refPyr.l0.data() + static_cast<size_t>(ry + py) * refPyr.w0 + rx;
+                const uint16_t* rowD = row + refPyr.w0;
+                for (int32_t px = 0; px < 14; px += 2) {
+                    grad += std::abs(static_cast<int32_t>(row[px + 2]) - static_cast<int32_t>(row[px])) +
+                            std::abs(static_cast<int32_t>(rowD[px]) - static_cast<int32_t>(row[px]));
+                }
+            }
+            if (grad < 256) continue;
+
+            // Coarse stride-2 search then 3x3 refine around winner.
+            int32_t bestSad = INT32_MAX;
+            int32_t bx = initShift.x, by = initShift.y;
+            for (int32_t dy = -searchR; dy <= searchR; dy += 2) {
+                for (int32_t dx = -searchR; dx <= searchR; dx += 2) {
+                    int32_t valid = 0;
+                    const int32_t s = sad16x16Valid(refPyr.l0.data(), altPyr.l0.data(),
+                                                    refPyr.w0, refPyr.h0,
+                                                    rx, ry, rx + initShift.x + dx, ry + initShift.y + dy, valid);
+                    if (valid < 200) continue;
+                    const int32_t normSad = (s * 256) / valid + (std::abs(dx) + std::abs(dy)) * 12;
+                    if (normSad < bestSad) {
+                        bestSad = normSad;
+                        bx = initShift.x + dx;
+                        by = initShift.y + dy;
+                    }
+                }
+            }
+            const int32_t cx0 = bx, cy0 = by;
+            for (int32_t dy = -2; dy <= 2; ++dy) {
+                for (int32_t dx = -2; dx <= 2; ++dx) {
+                    int32_t valid = 0;
+                    const int32_t s = sad16x16Valid(refPyr.l0.data(), altPyr.l0.data(),
+                                                    refPyr.w0, refPyr.h0,
+                                                    rx, ry, rx + cx0 + dx, ry + cy0 + dy, valid);
+                    if (valid < 200) continue;
+                    const int32_t normSad = (s * 256) / valid;
+                    if (normSad < bestSad) {
+                        bestSad = normSad;
+                        bx = cx0 + dx;
+                        by = cy0 + dy;
+                    }
+                }
+            }
+            obs.push_back({static_cast<float>(rx + 8), static_cast<float>(ry + 8),
+                           static_cast<float>(bx), static_cast<float>(by)});
+            if (obs.size() >= 24) break;
+        }
+        if (obs.size() >= 24) break;
+    }
+
+    if (obs.size() < 4) return identity;
+
+    // Deterministic 2-point RANSAC for 4-DOF similarity delta:
+    //   dx = a * u - b * v + tx,   dy = b * u + a * v + ty
+    const float cx = identity.cx;
+    const float cy = identity.cy;
+    const int n = static_cast<int>(obs.size());
+    int bestInliers = 0;
+    float bestErrSum = 1e30f;
+    Similarity2D bestModel = identity;
+
+    const int pairStep = std::max(1, n / 8);
+    for (int i = 0; i < n; i += pairStep) {
+        for (int j = i + 1; j < n; j += pairStep) {
+            const float u1 = obs[i].px - cx, v1 = obs[i].py - cy;
+            const float u2 = obs[j].px - cx, v2 = obs[j].py - cy;
+            const float du = u2 - u1, dv = v2 - v1;
+            const float len2 = du * du + dv * dv;
+            if (len2 < 2500.f) continue; // Require >= 50 px baseline in l0.
+
+            const float ddx = obs[j].dx - obs[i].dx;
+            const float ddy = obs[j].dy - obs[i].dy;
+            const float a = (ddx * du + ddy * dv) / len2;
+            const float b = (ddy * du - ddx * dv) / len2;
+            const float scale = std::sqrt((1.f + a) * (1.f + a) + b * b);
+            const float theta = std::atan2(b, 1.f + a);
+            // Bound to realistic handheld burst motion (scale +-4%, |roll| <= 4.5 deg).
+            if (scale < 0.96f || scale > 1.04f || std::abs(theta) > 0.08f) continue;
+
+            const float tx = obs[i].dx - (a * u1 - b * v1);
+            const float ty = obs[i].dy - (b * u1 + a * v1);
+
+            int inliers = 0;
+            float errSum = 0.f;
+            for (int k = 0; k < n; ++k) {
+                const float uk = obs[k].px - cx, vk = obs[k].py - cy;
+                const float ex = (a * uk - b * vk + tx) - obs[k].dx;
+                const float ey = (b * uk + a * vk + ty) - obs[k].dy;
+                const float e2 = ex * ex + ey * ey;
+                if (e2 <= 4.0f) { // <= 2 px l0 inlier tolerance
+                    ++inliers;
+                    errSum += e2;
+                }
+            }
+            if (inliers > bestInliers || (inliers == bestInliers && errSum < bestErrSum)) {
+                bestInliers = inliers;
+                bestErrSum = errSum;
+                bestModel = Similarity2D{a, b, tx, ty, cx, cy, true};
+            }
+        }
+    }
+
+    if (bestInliers < std::max(4, n / 2)) return identity;
+
+    // Least-squares refinement over all inliers.
+    double s1 = 0, sU = 0, sV = 0, sUU = 0, sDx = 0, sDy = 0, sUDx = 0, sVDy = 0, sUDy = 0, sVDx = 0;
+    for (int k = 0; k < n; ++k) {
+        const float u = obs[k].px - cx, v = obs[k].py - cy;
+        const float ex = (bestModel.a * u - bestModel.b * v + bestModel.tx) - obs[k].dx;
+        const float ey = (bestModel.b * u + bestModel.a * v + bestModel.ty) - obs[k].dy;
+        if (ex * ex + ey * ey > 4.0f) continue;
+        s1 += 1.0;
+        sU += u; sV += v;
+        sUU += static_cast<double>(u) * u + static_cast<double>(v) * v;
+        sDx += obs[k].dx; sDy += obs[k].dy;
+        sUDx += static_cast<double>(u) * obs[k].dx;
+        sVDy += static_cast<double>(v) * obs[k].dy;
+        sUDy += static_cast<double>(u) * obs[k].dy;
+        sVDx += static_cast<double>(v) * obs[k].dx;
+    }
+    if (s1 >= 4.0) {
+        // Solve centered 4-DOF normal equations (tx, ty decouple after subtracting means!).
+        const double uM = sU / s1, vM = sV / s1;
+        const double dxM = sDx / s1, dyM = sDy / s1;
+        const double denom = sUU - s1 * (uM * uM + vM * vM);
+        if (denom > 100.0) {
+            const double numA = (sUDx + sVDy) - s1 * (uM * dxM + vM * dyM);
+            const double numB = (sUDy - sVDx) - s1 * (uM * dyM - vM * dxM);
+            const float aRef = static_cast<float>(numA / denom);
+            const float bRef = static_cast<float>(numB / denom);
+            const float scale = std::sqrt((1.f + aRef) * (1.f + aRef) + bRef * bRef);
+            const float theta = std::atan2(bRef, 1.f + aRef);
+            if (scale >= 0.96f && scale <= 1.04f && std::abs(theta) <= 0.08f) {
+                bestModel.a = aRef;
+                bestModel.b = bRef;
+                bestModel.tx = static_cast<float>(dxM - (aRef * uM - bRef * vM));
+                bestModel.ty = static_cast<float>(dyM - (bRef * uM + aRef * vM));
+                bestModel.isActive = true;
+            }
+        }
+    }
+
+    // Skip warping if rotation/scale contribution across entire image is < 0.75 px (pure translation).
+    const float maxCornerDelta = std::hypot(bestModel.a * cx, bestModel.b * cx) +
+                                 std::hypot(bestModel.a * cy, bestModel.b * cy);
+    if (maxCornerDelta < 0.75f) {
+        bestModel.isActive = false;
+        bestModel.a = 0.f;
+        bestModel.b = 0.f;
+    }
+    return bestModel;
+}
+
 int32_t StreamingAlignMerge::sad16x16Valid(const uint16_t* refLayer,
                                            const uint16_t* altLayer,
                                            int32_t lw, int32_t lh,
@@ -917,12 +1095,13 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
 
     buildPyramid(altPtr, altPyr_);
 
-    // Step 1: Global coarse-to-fine camera translation estimate (eliminates macro-block jumps!).
+    // Step 1: Global coarse-to-fine translation + 4-DOF RANSAC similarity (handles wrist roll!).
     const Offset2i gShift = estimateGlobalShift(refPyr_, altPyr_);
-    stats_.lastGlobalShiftX = gShift.x * 2;
-    stats_.lastGlobalShiftY = gShift.y * 2;
+    const Similarity2D gSim = estimateGlobalSimilarity(refPyr_, altPyr_, gShift);
+    stats_.lastGlobalShiftX = static_cast<int32_t>(std::lround(gSim.tx * 2.f));
+    stats_.lastGlobalShiftY = static_cast<int32_t>(std::lround(gSim.ty * 2.f));
 
-    // Step 2: Constrained local tile refinement around global shift with smoothness bias.
+    // Step 2: Constrained local tile refinement around warped 4-DOF search center with smoothness bias.
     // Smoothness penalty scales with sensor dynamic range (~0.8% per pixel deviation).
     const float regPenaltyPerPx = 0.012f * std::max(1.f, meta_.whiteLevel - meta_.blackLevel[0]);
 
@@ -931,14 +1110,17 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
             const int32_t ry = ty * 8;
             for (int32_t tx = 0; tx < numTx_; ++tx) {
                 const int32_t rx = tx * 8;
+                const Offset2i centerShift = gSim.isActive
+                    ? gSim.warpShiftAt(static_cast<float>(rx + 8), static_cast<float>(ry + 8))
+                    : gShift;
                 float bestCost = 1e30f;
-                int32_t bestOx = gShift.x;
-                int32_t bestOy = gShift.y;
+                int32_t bestOx = centerShift.x;
+                int32_t bestOy = centerShift.y;
 
                 for (int32_t dy = -kLocalSearchRadius; dy <= kLocalSearchRadius; ++dy) {
                     for (int32_t dx = -kLocalSearchRadius; dx <= kLocalSearchRadius; ++dx) {
-                        const int32_t ox = gShift.x + dx;
-                        const int32_t oy = gShift.y + dy;
+                        const int32_t ox = centerShift.x + dx;
+                        const int32_t oy = centerShift.y + dy;
                         int32_t valid = 0;
                         const int32_t sad = sad16x16Valid(
                             refPyr_.l0.data(), altPyr_.l0.data(),

@@ -12,6 +12,25 @@ struct Offset2i {
     int32_t y = 0;
 };
 
+struct Similarity2D {
+    float a = 0.f;   // s * cos(theta) - 1 (delta-x coefficient)
+    float b = 0.f;   // s * sin(theta)
+    float tx = 0.f;  // shift at image center (cx, cy) in l0 pixels
+    float ty = 0.f;
+    float cx = 0.f;
+    float cy = 0.f;
+    bool isActive = false;
+
+    Offset2i warpShiftAt(float px, float py) const {
+        const float u = px - cx;
+        const float v = py - cy;
+        return Offset2i{
+            static_cast<int32_t>(std::lround(a * u - b * v + tx)),
+            static_cast<int32_t>(std::lround(b * u + a * v + ty))
+        };
+    }
+};
+
 struct AlignmentPyramid {
     int32_t w0 = 0, h0 = 0; // box_down2:   width/2, height/2
     int32_t w1 = 0, h1 = 0; // gauss_down4: w0/4, h0/4
@@ -78,6 +97,10 @@ private:
 
     Offset2i estimateGlobalShift(const AlignmentPyramid& refPyr,
                                  const AlignmentPyramid& altPyr) const;
+
+    Similarity2D estimateGlobalSimilarity(const AlignmentPyramid& refPyr,
+                                          const AlignmentPyramid& altPyr,
+                                          Offset2i initShift) const;
 
     static int64_t globalLayerSad(const uint16_t* refLayer,
                                   const uint16_t* altLayer,

@@ -1753,6 +1753,53 @@ void testSceneLutPresetsAndBlend() {
     std::printf("  Blended Daylight/Indoor LUT(0.50,0.45,0.40) -> (%.3f,%.3f,%.3f)\n", r, g, b);
 }
 
+void testWristRoll4DofAlignment() {
+    std::printf("Running testWristRoll4DofAlignment...\n");
+    constexpr int w = 512, h = 512;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.iso = 800;
+
+    auto sceneAt = [](float x, float y) -> uint16_t {
+        // Multi-scale textured non-periodic scene so every patch & corner matches uniquely.
+        const float v = std::sin(x * 0.055f) * std::cos(y * 0.047f) +
+                        0.6f * std::sin((x + y) * 0.031f) +
+                        0.4f * std::cos((x - y * 1.3f) * 0.023f);
+        return static_cast<uint16_t>(std::clamp(std::lround(450.f + v * 160.f), 100L, 950L));
+    };
+
+    std::vector<uint16_t> ref(static_cast<size_t>(w) * h);
+    std::vector<uint16_t> alt(static_cast<size_t>(w) * h);
+    const float theta = 0.035f; // ~2.0 deg handheld wrist roll! (~18 px corner shift on 512x512)
+    const float cT = std::cos(theta), sT = std::sin(theta);
+    const float cx = w * 0.5f, cy = h * 0.5f;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            ref[static_cast<size_t>(y) * w + x] = sceneAt(static_cast<float>(x), static_cast<float>(y));
+            const float u = x - cx, v = y - cy;
+            const float rx = cx + (cT * u + sT * v) - 4.f;
+            const float ry = cy + (-sT * u + cT * v) + 2.f;
+            alt[static_cast<size_t>(y) * w + x] = sceneAt(rx, ry);
+        }
+    }
+
+    StreamingAlignMerge merger;
+    CHECK(merger.init(reinterpret_cast<const uint8_t*>(ref.data()), w * 2, 2, meta, CaptureMode::HDR_PLUS, ColorProfile::SIGNATURE),
+          "4dof init failed");
+    CHECK(merger.accumulate(reinterpret_cast<const uint8_t*>(alt.data()), w * 2, 2),
+          "4dof accumulate failed");
+    const auto merged = merger.finalize();
+    const auto& st = merger.stats();
+    std::printf("  2.0-deg wrist roll merge: accepted=%d rejected=%d avgW=%.2f\n",
+                st.framesAccepted, st.framesRejected, st.avgTileWeight);
+    CHECK(st.framesAccepted == 2 && st.avgTileWeight >= 0.45f,
+          "4-DOF alignment should accept rotated handheld frame with high tile weight!");
+    CHECK(merged.size() == static_cast<size_t>(w) * h, "4dof merged size mismatch");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1797,6 +1844,7 @@ int main(int argc, char** argv) {
     testBacklitFaceLiftNoSkyHalo();
     testPurpleFringeHighlightGuard();
     testSceneLutPresetsAndBlend();
+    testWristRoll4DofAlignment();
     if (runBench) {
         bench4kMemory();
     }
