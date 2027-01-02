@@ -103,8 +103,16 @@ class PhotoProcessor(private val context: Context) {
         val zoomedBitmap = cropZoomBitmap(rawBitmap, meta.zoomRatio)
         if (zoomedBitmap !== rawBitmap) rawBitmap.recycle()
         val shouldMirror = meta.isFront && mirrorSelfie
-        val rotatedBitmap = rotateBitmap(zoomedBitmap, meta.rotationDeg, mirrorHorizontal = shouldMirror)
-        if (rotatedBitmap !== zoomedBitmap) zoomedBitmap.recycle()
+        // Memory optimization (4 GB RAM): for un-mirrored, un-zoomed SDR captures (standard rear HDR+/Night),
+        // avoid allocating a second 48 MiB rotated Bitmap and write EXIF TAG_ORIENTATION directly instead!
+        val useExifRotation = (!shouldMirror && !wantUltraHdr && meta.zoomRatio <= 1.02f)
+        val rotatedBitmap = if (useExifRotation) {
+            zoomedBitmap
+        } else {
+            rotateBitmap(zoomedBitmap, meta.rotationDeg, mirrorHorizontal = shouldMirror).also {
+                if (it !== zoomedBitmap) zoomedBitmap.recycle()
+            }
+        }
 
         if (wantUltraHdr && outGm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val gmRaw = grayBufferToBitmap(outGm, gmW, gmH)
@@ -128,7 +136,17 @@ class PhotoProcessor(private val context: Context) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val baseName = "R17_${captureMode.name}_${colorProfile.name}_$timestamp"
 
-        val jpegUri = saveJpeg(rotatedBitmap, "$baseName.jpg", meta, colorProfile, captureMode)
+        val exifOrient = if (useExifRotation) {
+            when (((meta.rotationDeg % 360) + 360) % 360) {
+                90 -> ExifInterface.ORIENTATION_ROTATE_90
+                180 -> ExifInterface.ORIENTATION_ROTATE_180
+                270 -> ExifInterface.ORIENTATION_ROTATE_270
+                else -> ExifInterface.ORIENTATION_NORMAL
+            }
+        } else {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val jpegUri = saveJpeg(rotatedBitmap, "$baseName.jpg", meta, colorProfile, captureMode, exifOrient)
         rotatedBitmap.recycle()
 
         val dngUri = if (outMergedBayer != null && meta.captureResult != null) {
@@ -231,6 +249,7 @@ class PhotoProcessor(private val context: Context) {
         meta: FrameCaptureMeta,
         profile: ColorProfile,
         mode: CaptureMode,
+        exifOrientation: Int = ExifInterface.ORIENTATION_NORMAL,
     ): Uri? {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -272,7 +291,7 @@ class PhotoProcessor(private val context: Context) {
                     ExifInterface.TAG_EXPOSURE_TIME,
                     "%.6f".format(Locale.US, meta.exposureTimeNs / 1_000_000_000.0)
                 )
-                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation.toString())
                 if (meta.telemetryComment.isNotEmpty()) {
                     // Plain ASCII key=val;key=val written in the same background pass (no orientation side effects).
                     exif.setAttribute(ExifInterface.TAG_USER_COMMENT, meta.telemetryComment)
