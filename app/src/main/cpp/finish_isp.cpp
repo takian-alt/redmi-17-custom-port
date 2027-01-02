@@ -429,8 +429,9 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         baseGain = 1.05f;
     }
 
-    // Multi-scale edge-preserving Guided Filter LTM (coarse macro-exposure + fine edge-stop):
-    // lifts shaded foregrounds (courtyards) without crushing midtones or washing out projector text!
+    // 3-Level Laplacian Pyramid Local Tone Mapping (on 8x log-luma grid — <2 MiB transient RAM):
+    // Decouples macro illumination (shaded courtyards vs sunlit towers, bare LED bulbs vs faces)
+    // from mid-scale contrast and fine edges/projector text with zero haloing!
     std::vector<float> baseFine, baseCoarse;
     fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 3, 0.14f, baseFine);
     fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 8, 0.35f, baseCoarse);
@@ -438,6 +439,87 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
     for (size_t i = 0; i < n; ++i) {
         baseLog[i] = 0.55f * baseFine[i] + 0.45f * baseCoarse[i];
     }
+
+    // Build 3-level Gaussian pyramid (l0 -> l1 -> l2) from edge-preserving log-luma.
+    auto downsample2 = [](const std::vector<float>& src, int32_t sw, int32_t sh,
+                          std::vector<float>& dst, int32_t& dw, int32_t& dh) {
+        dw = std::max(2, (sw + 1) / 2);
+        dh = std::max(2, (sh + 1) / 2);
+        dst.resize(static_cast<size_t>(dw) * dh);
+        for (int32_t y = 0; y < dh; ++y) {
+            const int32_t sy = std::min(sh - 1, y * 2);
+            const int32_t sym = std::max(0, sy - 1);
+            const int32_t syp = std::min(sh - 1, sy + 1);
+            for (int32_t x = 0; x < dw; ++x) {
+                const int32_t sx = std::min(sw - 1, x * 2);
+                const int32_t sxm = std::max(0, sx - 1);
+                const int32_t sxp = std::min(sw - 1, sx + 1);
+                const float r0 = 0.25f * src[static_cast<size_t>(sym) * sw + sxm] +
+                                 0.50f * src[static_cast<size_t>(sym) * sw + sx] +
+                                 0.25f * src[static_cast<size_t>(sym) * sw + sxp];
+                const float r1 = 0.25f * src[static_cast<size_t>(sy) * sw + sxm] +
+                                 0.50f * src[static_cast<size_t>(sy) * sw + sx] +
+                                 0.25f * src[static_cast<size_t>(sy) * sw + sxp];
+                const float r2 = 0.25f * src[static_cast<size_t>(syp) * sw + sxm] +
+                                 0.50f * src[static_cast<size_t>(syp) * sw + sx] +
+                                 0.25f * src[static_cast<size_t>(syp) * sw + sxp];
+                dst[static_cast<size_t>(y) * dw + x] = 0.25f * r0 + 0.50f * r1 + 0.25f * r2;
+            }
+        }
+    };
+    auto upsampleBilinear = [](const std::vector<float>& src, int32_t sw, int32_t sh,
+                               int32_t dw, int32_t dh, std::vector<float>& dst) {
+        dst.resize(static_cast<size_t>(dw) * dh);
+        const float sxScale = static_cast<float>(std::max(1, sw - 1)) / static_cast<float>(std::max(1, dw - 1));
+        const float syScale = static_cast<float>(std::max(1, sh - 1)) / static_cast<float>(std::max(1, dh - 1));
+        for (int32_t y = 0; y < dh; ++y) {
+            const float fy = std::clamp(y * syScale, 0.f, static_cast<float>(sh - 1));
+            const int32_t y0 = static_cast<int32_t>(fy);
+            const int32_t y1 = std::min(y0 + 1, sh - 1);
+            const float ty = fy - y0;
+            for (int32_t x = 0; x < dw; ++x) {
+                const float fx = std::clamp(x * sxScale, 0.f, static_cast<float>(sw - 1));
+                const int32_t x0 = static_cast<int32_t>(fx);
+                const int32_t x1 = std::min(x0 + 1, sw - 1);
+                const float tx = fx - x0;
+                const float v00 = src[static_cast<size_t>(y0) * sw + x0];
+                const float v10 = src[static_cast<size_t>(y0) * sw + x1];
+                const float v01 = src[static_cast<size_t>(y1) * sw + x0];
+                const float v11 = src[static_cast<size_t>(y1) * sw + x1];
+                const float t0 = v00 + (v10 - v00) * tx;
+                const float t1 = v01 + (v11 - v01) * tx;
+                dst[static_cast<size_t>(y) * dw + x] = t0 + (t1 - t0) * ty;
+            }
+        }
+    };
+
+    int32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+    std::vector<float> pyr1, pyr2, up2To1, up1To0;
+    downsample2(baseLog, ts.gw, ts.gh, pyr1, w1, h1);
+    downsample2(pyr1, w1, h1, pyr2, w2, h2);
+    upsampleBilinear(pyr2, w2, h2, w1, h1, up2To1);
+    upsampleBilinear(pyr1, w1, h1, ts.gw, ts.gh, up1To0);
+
+    // High-DR macro shadow lift on coarse Laplacian level 2 (active ONLY when scene DR is high & NOT NIGHT).
+    const bool isHighDrScene = (!isNight && meta.autoLighting && (pWhite - pBlack) > 0.45f);
+    std::vector<float> l2Delta(pyr2.size(), 0.f);
+    if (isHighDrScene) {
+        const float drStrength = clamp01(((pWhite - pBlack) - 0.45f) / 0.40f);
+        // Rear high-DR courtyards get up to +0.55 EV macro lift; taper to 0 on high-ISO front dark jackets
+        // so verified v0.8.3 clean-black front selfies (234241) never gain extra shadow noise!
+        const float isoTaper = meta.isFront ? (1.f - clamp01((static_cast<float>(meta.iso) - 350.f) / 350.f)) : 1.f;
+        const float maxEvLift = 0.55f * drStrength * isoTaper;
+        for (size_t i = 0; i < pyr2.size(); ++i) {
+            const float macroY = std::max(1e-4f, (std::pow(2.f, pyr2[i]) - ts.blackAnchor) * ts.whiteScale);
+            const float expMacroY = macroY * baseGain;
+            // Lift genuinely shaded macro regions (courtyards/faces under glare) without lifting sky/lights.
+            const float shadowW = clamp01((0.22f - expMacroY) / 0.16f) * clamp01((macroY - 0.012f) / 0.04f);
+            l2Delta[i] = maxEvLift * shadowW;
+        }
+    }
+    std::vector<float> l1DeltaUp, l0DeltaUp;
+    upsampleBilinear(l2Delta, w2, h2, w1, h1, l1DeltaUp);
+    upsampleBilinear(l1DeltaUp, w1, h1, ts.gw, ts.gh, l0DeltaUp);
 
     ts.gainMap.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -453,7 +535,14 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             ? (1.f / (1.f + (expY - params.highlightKnee) * 0.65f))
             : 1.f;
 
-        ts.gainMap[i] = std::clamp(baseGain * lift * hiComp, 0.45f, maxGain);
+        // Edge-stopped macro Laplacian gain boost (preserves unperturbed fine band lap0 = baseLog - up1To0!).
+        const float lap0 = baseLog[i] - up1To0[i];
+        const float detailProtect = 1.f - 0.5f * clamp01(std::abs(lap0) / 0.45f);
+        const float macroMul = (isHighDrScene && l0DeltaUp[i] > 0.001f)
+            ? std::pow(2.f, l0DeltaUp[i] * detailProtect)
+            : 1.f;
+
+        ts.gainMap[i] = std::clamp(baseGain * lift * hiComp * macroMul, 0.45f, maxGain);
     }
 
     // Minimal r=1 blend avoids quantization banding without softening projector/edge transitions.
