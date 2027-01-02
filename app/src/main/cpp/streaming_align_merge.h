@@ -51,9 +51,15 @@ public:
 
     bool accumulate(const uint8_t* rawBytes,
                     int32_t rowStrideBytes,
-                    int32_t pixelStrideBytes);
+                    int32_t pixelStrideBytes,
+                    float exposureMulOverride = 0.f);
 
     std::vector<uint16_t> finalize();
+
+    // Compact 1/4-res over-range HDR highlight ratios [1.0..6.0] (empty unless short-bracket exceeded whiteLevel).
+    int32_t hdrMapWidth() const { return hdrMapW_; }
+    int32_t hdrMapHeight() const { return hdrMapH_; }
+    const std::vector<float>& hdrHighlightMap() const { return hdrMap_; }
 
     const BurstStats& stats() const { return stats_; }
     const FrameMetadata& metadata() const { return meta_; }
@@ -106,11 +112,15 @@ private:
     AlignmentPyramid altPyr_;
     std::vector<uint16_t> altScratch_;
 
-    std::vector<uint32_t> accumNum_;
+    std::vector<float> accumNum_;
     std::vector<uint32_t> tileWSum_;
     std::vector<Offset2i> tileOffsets_;
     std::vector<Offset2i> tileOffsetsRaw_;
     std::vector<uint32_t> tileWeights_;
+
+    int32_t hdrMapW_ = 0;
+    int32_t hdrMapH_ = 0;
+    std::vector<float> hdrMap_;
 
     uint16_t winLut_[kTileSize]{};
     bool initialized_ = false;

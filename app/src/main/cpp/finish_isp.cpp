@@ -835,9 +835,20 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float bLin = std::max(0.f, (bLinRaw - ts.blackAnchor) * ts.whiteScale);
 
                     const float localGain = sampleBilinear(ts.gainMap, ts.gw, ts.gh, static_cast<float>(x) * scaleGx, fgy);
-                    const float rHdr = rLin * localGain;
-                    const float gHdr = gLin * localGain;
-                    const float bHdr = bLin * localGain;
+                    float hdrBoost = 1.0f;
+                    if (meta.hdrHighlightMap && meta.hdrMapW > 0 && meta.hdrMapH > 0) {
+                        const float maxCamPre = std::max({rCam, gCam, bCam});
+                        if (maxCamPre > 0.88f) {
+                            const int32_t hx = std::clamp(x >> 2, 0, meta.hdrMapW - 1);
+                            const int32_t hy = std::clamp(gy >> 2, 0, meta.hdrMapH - 1);
+                            const float ratio = std::clamp(meta.hdrHighlightMap[static_cast<size_t>(hy) * meta.hdrMapW + hx], 1.f, 6.f);
+                            const float blend = smoothstep(0.88f, 0.99f, maxCamPre);
+                            hdrBoost = 1.f + (ratio - 1.f) * blend;
+                        }
+                    }
+                    const float rHdr = rLin * localGain * hdrBoost;
+                    const float gHdr = gLin * localGain * hdrBoost;
+                    const float bHdr = bLin * localGain * hdrBoost;
 
                     const float maxCh = std::max({rHdr, gHdr, bHdr});
                     float rSdr = rHdr, gSdr = gHdr, bSdr = bHdr;
@@ -869,8 +880,9 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                             const int32_t gmy = std::min(gainmapHeight - 1, gy / 4);
                             const float hdrY = std::max(1e-4f, 0.2126f * rHdr + 0.7152f * gHdr + 0.0722f * bHdr);
                             const float sdrY = std::max(1e-4f, 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr);
+                            const float maxRatio = meta.enableTrueHdrGainmap ? 8.f : 4.f;
                             gmLog2[static_cast<size_t>(gmy) * gainmapWidth + gmx] =
-                                std::log2(std::clamp(hdrY / sdrY, 1.f, 4.f));
+                                std::log2(std::clamp(hdrY / sdrY, 1.f, maxRatio));
                         }
                     }
 

@@ -649,7 +649,9 @@ class Camera2BurstController(
             val prevExpHdr = latestPreviewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val prevIsoHdr = latestPreviewResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val flashRequested = profile.hasFlash && currentFlashMode != FlashMode.OFF
-            val wantUnderexpBracket = (mode == CaptureMode.HDR_PLUS && !profile.isFront &&
+            val frontClipPct = latestHistogramSample?.clippedPct ?: 0f
+            val wantFrontBracket = profile.isFront && frontClipPct.isFinite() && frontClipPct > 1.5f
+            val wantUnderexpBracket = (mode == CaptureMode.HDR_PLUS && (!profile.isFront || wantFrontBracket) &&
                 !flashRequested && currentEvIndex == 0 && numFrames >= 5 &&
                 prevExpHdr > 0L && prevIsoHdr > 0 && profile.exposureRangeNs != null)
             val wantNightShortBracket = (mode == CaptureMode.NIGHT && !flashRequested &&

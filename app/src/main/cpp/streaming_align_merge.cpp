@@ -266,6 +266,7 @@ void wienerBlendTile32(const uint16_t* refPtr,
                        const NoiseModel& noise,
                        float wienerC,
                        bool isNightMode,
+                       bool isShortBracket,
                        uint16_t outTile[32][32]) {
     const float cScale = wienerC * 8.0f; // Accounts for E[(alt-ref)^2] = 2*sigma^2 & robust edge cutoff.
     const bool useSubpixel = (std::abs(subFx) > 0.05f || std::abs(subFy) > 0.05f);
@@ -368,6 +369,9 @@ void wienerBlendTile32(const uint16_t* refPtr,
 
                     // Per-pixel ghost guard: moving hands, mouths, blinking eyes, and walking pedestrians
                     // snap cleanly back to the sharpest reference frame while preserving multi-frame Gaussian SNR.
+                    // For short-exposure HDR brackets where ref_ is clipped (>= 94% whiteLevel), INVERT the
+                    // fallback so unclipped scaled highlights from the short frame are preserved!
+                    const float refClipFloor = meta.blackLevel[siteIdx] + 0.94f * range;
                     const float ghostThresh = isNightMode
                         ? std::max(0.028f * range, 3.6f * std::sqrt(varDct))
                         : std::max(0.032f * range, 3.8f * std::sqrt(varDct));
@@ -378,6 +382,12 @@ void wienerBlendTile32(const uint16_t* refPtr,
                             const int lx = baseLx + bx * 2;
                             const float rv = refBlk[by][bx];
                             const float av = altBlk[by][bx];
+                            if (isShortBracket && rv >= refClipFloor && av > rv) {
+                                // Clipped reference highlight: recover true linear signal from unclipped short frame!
+                                outTile[ly][lx] = static_cast<uint16_t>(
+                                    std::clamp(std::lround(av), 0L, 65535L));
+                                continue;
+                            }
                             const float delta = std::abs(av - rv);
                             float outVal = outBlk[by][bx];
                             if (delta > ghostThresh) {
@@ -740,7 +750,10 @@ bool StreamingAlignMerge::init(const uint8_t* rawBytes,
     buildPyramid(ref_.data(), refPyr_);
 
     const size_t numPixels = static_cast<size_t>(w_) * h_;
-    accumNum_.assign(numPixels, 0u);
+    accumNum_.assign(numPixels, 0.f);
+    hdrMapW_ = 0;
+    hdrMapH_ = 0;
+    hdrMap_.clear();
     const size_t numTiles = static_cast<size_t>(numTx_) * numTy_;
     tileWSum_.assign(numTiles, static_cast<uint32_t>(kMaxTileWeight));
     tileOffsets_.assign(numTiles, Offset2i{0, 0});
@@ -758,7 +771,7 @@ bool StreamingAlignMerge::init(const uint8_t* rawBytes,
             const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
 
             const uint16_t* rp = ref_.data() + static_cast<size_t>(y) * w_;
-            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+            float* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
 
             for (int32_t x = 0; x < w_; ++x) {
                 const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
@@ -774,7 +787,7 @@ bool StreamingAlignMerge::init(const uint8_t* rawBytes,
                 const uint32_t c11 = (t1x != t0x && t1y != t0y) ? ((wx1 * wy1) >> 5) : 0;
 
                 const uint32_t wSum = (c00 + c10 + c01 + c11) * static_cast<uint32_t>(kMaxTileWeight);
-                ap[x] = static_cast<uint32_t>(rp[x]) * wSum;
+                ap[x] = static_cast<float>(rp[x]) * static_cast<float>(wSum);
             }
         }
     });
@@ -789,7 +802,8 @@ bool StreamingAlignMerge::init(const uint8_t* rawBytes,
 
 bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                                      int32_t rowStrideBytes,
-                                     int32_t pixelStrideBytes) {
+                                     int32_t pixelStrideBytes,
+                                     float exposureMulOverride) {
     if (!initialized_ || !rawBytes) return false;
 
     const auto tStart = std::chrono::steady_clock::now();
@@ -802,53 +816,62 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
         altPtr = altScratch_.data();
     }
 
-    // Fast scalar gain/flicker normalization: keeps minor 50 Hz LED flicker or AE settle (+/-15%)
-    // from tripping Wiener/ghost rejection and losing multi-frame noise reduction.
+    // Float over-range gain/flicker normalization: supports minor 50 Hz LED flicker (+/-15%),
+    // -1.0 EV HDR+ brackets (2x), and 1/4x–1/6x Night short brackets (up to 6.5x) WITHOUT
+    // clamping recovered highlights to meta_.whiteLevel!
+    float frameGainScale = 1.0f;
     {
-        const float bl = meta_.blackLevel[0];
-        const float span = std::max(1.f, meta_.whiteLevel - bl);
-        const float lo = bl + 0.08f * span;
-        const float hi = bl + 0.82f * span;
-        double refSum = 0.0, altSum = 0.0;
-        int64_t cnt = 0;
-        for (int32_t y = 8; y < h_ - 8; y += 16) {
-            const uint16_t* rr = ref_.data() + static_cast<size_t>(y) * w_;
-            const uint16_t* ar = altPtr + static_cast<size_t>(y) * w_;
-            for (int32_t x = 8; x < w_ - 8; x += 16) {
-                const float rv = static_cast<float>(rr[x]);
-                const float av = static_cast<float>(ar[x]);
-                if (rv > lo && rv < hi && av > lo && av < hi) {
-                    refSum += (rv - bl);
-                    altSum += (av - bl);
-                    ++cnt;
+        float gainScale = 1.0f;
+        if (exposureMulOverride > 0.2f && std::isfinite(exposureMulOverride)) {
+            gainScale = std::clamp(exposureMulOverride, 0.50f, 6.50f);
+        } else {
+            const float bl = meta_.blackLevel[0];
+            const float span = std::max(1.f, meta_.whiteLevel - bl);
+            const float lo = bl + 0.08f * span;
+            const float hi = bl + 0.82f * span;
+            double refSum = 0.0, altSum = 0.0;
+            int64_t cnt = 0;
+            for (int32_t y = 8; y < h_ - 8; y += 16) {
+                const uint16_t* rr = ref_.data() + static_cast<size_t>(y) * w_;
+                const uint16_t* ar = altPtr + static_cast<size_t>(y) * w_;
+                for (int32_t x = 8; x < w_ - 8; x += 16) {
+                    const float rv = static_cast<float>(rr[x]);
+                    const float av = static_cast<float>(ar[x]);
+                    if (rv > lo && rv < hi && av > lo && av < hi) {
+                        refSum += (rv - bl);
+                        altSum += (av - bl);
+                        ++cnt;
+                    }
                 }
+            }
+            if (cnt >= 64 && altSum > 100.0) {
+                gainScale = std::clamp(static_cast<float>(refSum / altSum), 0.65f, 6.50f);
             }
         }
-        if (cnt >= 64 && altSum > 100.0) {
-            // Supports both minor 50 Hz LED flicker (+/-15%) and -1.0 EV HDR+ bracketed frames (up to 2.25x).
-            const float gainScale = std::clamp(static_cast<float>(refSum / altSum), 0.65f, 2.25f);
-            if (std::abs(gainScale - 1.0f) > 0.02f) {
-                const size_t nPx = static_cast<size_t>(w_) * h_;
-                if (altPtr != altScratch_.data()) {
-                    altScratch_.resize(nPx);
-                }
-                const float maxVal = meta_.whiteLevel;
-                parallelForRows(0, h_, numThreads_, [&](int32_t y0, int32_t y1) {
-                    for (int32_t y = y0; y < y1; ++y) {
-                        const uint16_t* srcRow = altPtr + static_cast<size_t>(y) * w_;
-                        uint16_t* dstRow = altScratch_.data() + static_cast<size_t>(y) * w_;
-                        for (int32_t x = 0; x < w_; ++x) {
-                            const int siteIdx = ((y & 1) << 1) | (x & 1);
-                            const float bSite = meta_.blackLevel[siteIdx];
-                            const float norm = std::max(0.f, static_cast<float>(srcRow[x]) - bSite) * gainScale + bSite;
-                            dstRow[x] = static_cast<uint16_t>(std::clamp(std::lround(norm), 0L, static_cast<long>(maxVal)));
-                        }
-                    }
-                });
-                altPtr = altScratch_.data();
+        frameGainScale = gainScale;
+        if (std::abs(gainScale - 1.0f) > 0.02f) {
+            const size_t nPx = static_cast<size_t>(w_) * h_;
+            if (altPtr != altScratch_.data()) {
+                altScratch_.resize(nPx);
             }
+            // Allow over-range values up to 6.5 * whiteLevel inside 16-bit scratch (zero clip loss!).
+            const float maxHdrVal = std::min(65535.f, std::max(meta_.whiteLevel * 6.5f, meta_.whiteLevel));
+            parallelForRows(0, h_, numThreads_, [&](int32_t y0, int32_t y1) {
+                for (int32_t y = y0; y < y1; ++y) {
+                    const uint16_t* srcRow = altPtr + static_cast<size_t>(y) * w_;
+                    uint16_t* dstRow = altScratch_.data() + static_cast<size_t>(y) * w_;
+                    for (int32_t x = 0; x < w_; ++x) {
+                        const int siteIdx = ((y & 1) << 1) | (x & 1);
+                        const float bSite = meta_.blackLevel[siteIdx];
+                        const float norm = std::max(0.f, static_cast<float>(srcRow[x]) - bSite) * gainScale + bSite;
+                        dstRow[x] = static_cast<uint16_t>(std::clamp(std::lround(norm), 0L, static_cast<long>(maxHdrVal)));
+                    }
+                }
+            });
+            altPtr = altScratch_.data();
         }
     }
+    const bool isShortBracket = (frameGainScale > 1.35f);
 
     buildPyramid(altPtr, altPyr_);
 
@@ -1057,18 +1080,18 @@ bool StreamingAlignMerge::accumulate(const uint8_t* rawBytes,
                             ref_.data(), altPtr, w_, h_,
                             tileX0, tileY0, off, subFx, subFy,
                             meta_, noise, params_.wienerC,
-                            mode_ == CaptureMode::NIGHT, mergedTile);
+                            mode_ == CaptureMode::NIGHT, isShortBracket, mergedTile);
 
                         const int32_t yEnd = std::min(h_, tileY0 + kTileSize);
                         const int32_t xEnd = std::min(w_, tileX0 + kTileSize);
                         for (int32_t y = tileY0; y < yEnd; ++y) {
                             const int32_t ly = y - tileY0;
                             const uint32_t wy = winLut_[ly];
-                            uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+                            float* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
                             for (int32_t x = tileX0; x < xEnd; ++x) {
                                 const int32_t lx = x - tileX0;
-                                const uint32_t c = (static_cast<uint32_t>(winLut_[lx]) * wy) >> 5;
-                                ap[x] += static_cast<uint32_t>(mergedTile[ly][lx]) * (c * tw);
+                                const float c = static_cast<float>((static_cast<uint32_t>(winLut_[lx]) * wy) >> 5);
+                                ap[x] += static_cast<float>(mergedTile[ly][lx]) * (c * static_cast<float>(tw));
                             }
                         }
                     }
@@ -1091,48 +1114,77 @@ std::vector<uint16_t> StreamingAlignMerge::finalize() {
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint16_t> merged(static_cast<size_t>(w_) * h_);
+    const float whiteLvl = std::max(1.f, meta_.whiteLevel);
+    const float dngCap = std::min(65535.f, whiteLvl);
+    std::atomic<bool> hasOverRange{false};
+    const int32_t gw = std::max(1, (w_ + 3) / 4);
+    const int32_t gh = std::max(1, (h_ + 3) / 4);
+    hdrMap_.assign(static_cast<size_t>(gw) * gh, 1.0f);
+    hdrMapW_ = gw;
+    hdrMapH_ = gh;
 
-    parallelForRows(0, h_, numThreads_, [this, &merged](int32_t y0, int32_t y1) {
-        for (int32_t y = y0; y < y1; ++y) {
-            const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
-            const int32_t t1y = std::clamp(y / kTileStep, 0, numTy_ - 1);
-            const int32_t iy0 = y - t0y * kTileStep;
-            const int32_t iy1 = y - t1y * kTileStep;
-            const uint32_t wy0 = (iy0 >= 0 && iy0 < kTileSize) ? winLut_[iy0] : 0;
-            const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
+    parallelForRows(0, gh, numThreads_, [this, &merged, &hasOverRange, whiteLvl, dngCap, gw](int32_t hmy0, int32_t hmy1) {
+        bool localOverRange = false;
+        for (int32_t hmy = hmy0; hmy < hmy1; ++hmy) {
+            const int32_t yStart = hmy * 4;
+            const int32_t yEnd = std::min(h_, yStart + 4);
+            for (int32_t y = yStart; y < yEnd; ++y) {
+                const int32_t t0y = std::clamp(y / kTileStep - 1, 0, numTy_ - 1);
+                const int32_t t1y = std::clamp(y / kTileStep, 0, numTy_ - 1);
+                const int32_t iy0 = y - t0y * kTileStep;
+                const int32_t iy1 = y - t1y * kTileStep;
+                const uint32_t wy0 = (iy0 >= 0 && iy0 < kTileSize) ? winLut_[iy0] : 0;
+                const uint32_t wy1 = (iy1 >= 0 && iy1 < kTileSize) ? winLut_[iy1] : 0;
 
-            const uint32_t* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
-            const uint16_t* rp = ref_.data() + static_cast<size_t>(y) * w_;
-            uint16_t* out = merged.data() + static_cast<size_t>(y) * w_;
+                const float* ap = accumNum_.data() + static_cast<size_t>(y) * w_;
+                const uint16_t* rp = ref_.data() + static_cast<size_t>(y) * w_;
+                uint16_t* out = merged.data() + static_cast<size_t>(y) * w_;
 
-            for (int32_t x = 0; x < w_; ++x) {
-                const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
-                const int32_t t1x = std::clamp(x / kTileStep, 0, numTx_ - 1);
-                const int32_t ix0 = x - t0x * kTileStep;
-                const int32_t ix1 = x - t1x * kTileStep;
-                const uint32_t wx0 = (ix0 >= 0 && ix0 < kTileSize) ? winLut_[ix0] : 0;
-                const uint32_t wx1 = (ix1 >= 0 && ix1 < kTileSize) ? winLut_[ix1] : 0;
+                for (int32_t x = 0; x < w_; ++x) {
+                    const int32_t t0x = std::clamp(x / kTileStep - 1, 0, numTx_ - 1);
+                    const int32_t t1x = std::clamp(x / kTileStep, 0, numTx_ - 1);
+                    const int32_t ix0 = x - t0x * kTileStep;
+                    const int32_t ix1 = x - t1x * kTileStep;
+                    const uint32_t wx0 = (ix0 >= 0 && ix0 < kTileSize) ? winLut_[ix0] : 0;
+                    const uint32_t wx1 = (ix1 >= 0 && ix1 < kTileSize) ? winLut_[ix1] : 0;
 
-                const uint32_t c00 = (wx0 * wy0) >> 5;
-                const uint32_t c10 = (t1x != t0x) ? ((wx1 * wy0) >> 5) : 0;
-                const uint32_t c01 = (t1y != t0y) ? ((wx0 * wy1) >> 5) : 0;
-                const uint32_t c11 = (t1x != t0x && t1y != t0y) ? ((wx1 * wy1) >> 5) : 0;
+                    const uint32_t c00 = (wx0 * wy0) >> 5;
+                    const uint32_t c10 = (t1x != t0x) ? ((wx1 * wy0) >> 5) : 0;
+                    const uint32_t c01 = (t1y != t0y) ? ((wx0 * wy1) >> 5) : 0;
+                    const uint32_t c11 = (t1x != t0x && t1y != t0y) ? ((wx1 * wy1) >> 5) : 0;
 
-                const uint32_t den =
-                    c00 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t0x] +
-                    c10 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t1x] +
-                    c01 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t0x] +
-                    c11 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t1x];
+                    const uint32_t den =
+                        c00 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t0x] +
+                        c10 * tileWSum_[static_cast<size_t>(t0y) * numTx_ + t1x] +
+                        c01 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t0x] +
+                        c11 * tileWSum_[static_cast<size_t>(t1y) * numTx_ + t1x];
 
-                if (den == 0) {
-                    out[x] = rp[x];
-                } else {
-                    const uint32_t val = (ap[x] + (den >> 1)) / den;
-                    out[x] = static_cast<uint16_t>(std::min<uint32_t>(val, 65535u));
+                    if (den == 0) {
+                        out[x] = rp[x];
+                    } else {
+                        const float valF = ap[x] / static_cast<float>(den);
+                        if (valF > whiteLvl * 1.01f) {
+                            localOverRange = true;
+                            const float ratio = std::clamp(valF / whiteLvl, 1.0f, 6.0f);
+                            float& slot = hdrMap_[static_cast<size_t>(hmy) * gw + (x >> 2)];
+                            if (ratio > slot) slot = ratio;
+                        }
+                        // Keep merged uint16_t strictly <= whiteLevel for pure DNG compliance.
+                        out[x] = static_cast<uint16_t>(std::clamp(std::lround(valF), 0L, static_cast<long>(dngCap)));
+                    }
                 }
             }
         }
+        if (localOverRange) {
+            hasOverRange.store(true, std::memory_order_relaxed);
+        }
     });
+
+    if (!hasOverRange.load(std::memory_order_relaxed)) {
+        hdrMapW_ = 0;
+        hdrMapH_ = 0;
+        std::vector<float>().swap(hdrMap_);
+    }
 
     if (totalTileCount_ > 0) {
         stats_.avgTileWeight = static_cast<float>(totalWeightAccum_ / static_cast<double>(totalTileCount_));
@@ -1146,7 +1198,7 @@ std::vector<uint16_t> StreamingAlignMerge::finalize() {
     std::vector<uint16_t>().swap(altPyr_.l1);
     std::vector<uint16_t>().swap(altPyr_.l2);
     std::vector<uint16_t>().swap(altScratch_);
-    std::vector<uint32_t>().swap(accumNum_);
+    std::vector<float>().swap(accumNum_);
     std::vector<uint32_t>().swap(tileWSum_);
     std::vector<uint32_t>().swap(tileWeights_);
     std::vector<Offset2i>().swap(tileOffsetsRaw_);

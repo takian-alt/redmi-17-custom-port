@@ -74,7 +74,15 @@ struct FrameMetadata {
     float faceRect[4] = {0.f, 0.f, 0.f, 0.f}; // x0, y0, x1, y1
     // Optional isolated AutoSceneController overlays (default 0.0f = bit-for-bit identical baseline!).
     float naturalBlend = 0.f;      // [0.0..1.0] smooth Rich -> Natural portrait blend
-    float dehazeBlackShift = 0.f;  // [0.0..0.025] replaces built-in front black anchor when > 0 (no double-dehaze!)
+    float dehazeBlackShift = 0.f;  // [0.0..0.025] floor for adaptive front black anchor
+    // Optional 1/4-res over-range HDR highlight ratio map [1.0..6.0] from short-exposure brackets (3 MiB lazy).
+    int32_t hdrMapW = 0;
+    int32_t hdrMapH = 0;
+    const float* hdrHighlightMap = nullptr;
+    // Phase E (H1): optional ISO >= 1600 horizontal row-banding suppression (feature-flagged).
+    bool enableRowBandingFix = false;
+    // Phase E (H4): enable true unclamped HDR gainmap headroom (1..8x) from float short brackets.
+    bool enableTrueHdrGainmap = true;
 };
 
 // Returns calibrated noise model (uses Camera2 SENSOR_NOISE_PROFILE when valid,

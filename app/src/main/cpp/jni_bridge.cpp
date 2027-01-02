@@ -26,6 +26,9 @@ struct BurstSession {
 
 struct FinalizedMerge {
     std::vector<uint16_t> mergedBayer;
+    std::vector<float> hdrMap;
+    int32_t hdrMapW = 0;
+    int32_t hdrMapH = 0;
     r17isp::FrameMetadata meta;
     r17isp::CaptureMode mode = r17isp::CaptureMode::HDR_PLUS;
     r17isp::BurstStats stats;
@@ -207,12 +210,14 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeAddFrame(
     jlong handle,
     jobject rawBuffer,
     jint rowStrideBytes,
-    jint pixelStrideBytes) {
+    jint pixelStrideBytes,
+    jfloat exposureMulOverride) {
     if (handle == 0 || !rawBuffer) return JNI_FALSE;
     auto* session = reinterpret_cast<BurstSession*>(handle);
     auto* rawPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer));
     if (!rawPtr) return JNI_FALSE;
-    return session->merger.accumulate(rawPtr, rowStrideBytes, pixelStrideBytes) ? JNI_TRUE : JNI_FALSE;
+    return session->merger.accumulate(rawPtr, rowStrideBytes, pixelStrideBytes,
+                                      static_cast<float>(exposureMulOverride)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL
@@ -230,7 +235,15 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeFinalizeMerge(
         LOGE("finalize() returned empty buffer");
         return 0;
     }
+    fm->hdrMap = session->merger.hdrHighlightMap();
+    fm->hdrMapW = session->merger.hdrMapWidth();
+    fm->hdrMapH = session->merger.hdrMapHeight();
     fm->meta = std::move(session->meta);
+    if (!fm->hdrMap.empty() && fm->hdrMapW > 0 && fm->hdrMapH > 0) {
+        fm->meta.hdrMapW = fm->hdrMapW;
+        fm->meta.hdrMapH = fm->hdrMapH;
+        fm->meta.hdrHighlightMap = fm->hdrMap.data();
+    }
     fm->mode = session->mode;
     fm->stats = session->merger.stats();
     session.reset();
@@ -289,7 +302,9 @@ Java_com_takian_redmi17cam_processing_NativeIspBridge_nativeRunFinish(
         fm->stats,
         nullptr);
 
+    fm->meta.hdrHighlightMap = nullptr;
     std::vector<uint16_t>().swap(fm->mergedBayer);
+    std::vector<float>().swap(fm->hdrMap);
 
     LOGI("Burst done: accepted=%d rejected=%d avgW=%.2f align=%.1fms merge=%.1fms finish=%.1fms "
          "hotPx=%d lsc=%d halNoise=%d vulkan=%d subpx=%d peakRss=%lldKB",

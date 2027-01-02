@@ -266,6 +266,7 @@ object BurstSpoolQueue {
             val secondBestIdx = job.frames.indices
                 .filter { it != refIdx }
                 .maxByOrNull { scores[it] } ?: -1
+            val refExpIso = (meta.exposureTimeNs.toDouble() * meta.iso.toDouble()).coerceAtLeast(1.0)
             for (i in job.frames.indices) {
                 if (i == refIdx) continue
                 if (bestSharp > 0f && scores[i] < minSharpAccept && i != secondBestIdx) {
@@ -275,7 +276,14 @@ object BurstSpoolQueue {
                 val fi = job.frames[i]
                 if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
                 bufA.rewind()
-                val ok = NativeIspBridge.addFrame(handle, bufA, fi.rowStride, fi.pixelStride)
+                val frameExpNs = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                val frameIso = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                val expMulOverride = if (frameExpNs > 0L && frameIso > 0) {
+                    (refExpIso / (frameExpNs.toDouble() * frameIso.toDouble())).toFloat().coerceIn(0.5f, 6.5f)
+                } else {
+                    0f
+                }
+                val ok = NativeIspBridge.addFrame(handle, bufA, fi.rowStride, fi.pixelStride, expMulOverride)
                 if (!ok) Log.w(TAG, "Job ${job.id}: addFrame returned false on frame $i")
             }
 

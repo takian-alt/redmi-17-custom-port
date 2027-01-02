@@ -77,7 +77,8 @@ object NativeIspBridge {
         rawDirect: ByteBuffer,
         rowStrideBytes: Int,
         pixelStrideBytes: Int,
-    ): Boolean = nativeAddFrame(handle, rawDirect, rowStrideBytes, pixelStrideBytes)
+        exposureMulOverride: Float = 0f,
+    ): Boolean = nativeAddFrame(handle, rawDirect, rowStrideBytes, pixelStrideBytes, exposureMulOverride)
 
     fun finalizeMerge(
         handle: Long,
@@ -183,6 +184,7 @@ object NativeIspBridge {
         rawBuffer: ByteBuffer,
         rowStrideBytes: Int,
         pixelStrideBytes: Int,
+        exposureMulOverride: Float,
     ): Boolean
 
     private external fun nativeFinalizeMerge(
