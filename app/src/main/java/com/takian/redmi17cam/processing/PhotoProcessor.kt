@@ -21,7 +21,6 @@ import com.takian.redmi17cam.camera.FrameCaptureMeta
 import com.takian.redmi17cam.camera.IspStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -54,6 +53,7 @@ class PhotoProcessor(private val context: Context) {
         captureMode: CaptureMode,
         ultraHdrEnabled: Boolean,
         saveDngEnabled: Boolean,
+        mirrorSelfie: Boolean = true,
     ): SavedPhotoResult? = withContext(Dispatchers.Default) {
         val w = meta.width
         val h = meta.height
@@ -102,14 +102,15 @@ class PhotoProcessor(private val context: Context) {
         val rawBitmap = rgbBufferToBitmap(outRgb, w, h)
         val zoomedBitmap = cropZoomBitmap(rawBitmap, meta.zoomRatio)
         if (zoomedBitmap !== rawBitmap) rawBitmap.recycle()
-        val rotatedBitmap = rotateBitmap(zoomedBitmap, meta.rotationDeg, mirrorHorizontal = meta.isFront)
+        val shouldMirror = meta.isFront && mirrorSelfie
+        val rotatedBitmap = rotateBitmap(zoomedBitmap, meta.rotationDeg, mirrorHorizontal = shouldMirror)
         if (rotatedBitmap !== zoomedBitmap) zoomedBitmap.recycle()
 
         if (wantUltraHdr && outGm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val gmRaw = grayBufferToBitmap(outGm, gmW, gmH)
             val gmZoom = cropZoomBitmap(gmRaw, meta.zoomRatio)
             if (gmZoom !== gmRaw) gmRaw.recycle()
-            val gmRot = rotateBitmap(gmZoom, meta.rotationDeg, mirrorHorizontal = meta.isFront)
+            val gmRot = rotateBitmap(gmZoom, meta.rotationDeg, mirrorHorizontal = shouldMirror)
             if (gmRot !== gmZoom) gmZoom.recycle()
             val gainmap = Gainmap(gmRot).apply {
                 val minRatio = 2f.pow(stats.gainmapMinLog2.coerceIn(0f, 3f))
@@ -240,10 +241,9 @@ class PhotoProcessor(private val context: Context) {
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
-            val bytesOut = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, bytesOut)
+            // Stream JPEG directly into MediaStore OutputStream (saves ~8 MiB peak RAM vs ByteArrayOutputStream).
             resolver.openOutputStream(uri)?.use { out ->
-                out.write(bytesOut.toByteArray())
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
             }
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)

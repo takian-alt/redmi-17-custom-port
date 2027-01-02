@@ -40,6 +40,7 @@ data class SpooledBurstJob(
     val captureMode: CaptureMode,
     val ultraHdrEnabled: Boolean,
     val saveDngEnabled: Boolean,
+    val mirrorSelfie: Boolean = true,
 )
 
 data class ProcessingQueueState(
@@ -299,6 +300,7 @@ object BurstSpoolQueue {
                     captureMode = mode,
                     ultraHdrEnabled = job.ultraHdrEnabled,
                     saveDngEnabled = job.saveDngEnabled,
+                    mirrorSelfie = job.mirrorSelfie,
                 )
             }
             if (saved != null) {

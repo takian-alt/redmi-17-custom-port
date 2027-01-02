@@ -101,6 +101,10 @@ fun CameraScreen(
     onSelectDetailPreset: (DetailPreset) -> Unit,
     onToggleUltraHdr: () -> Unit,
     onToggleSaveDng: () -> Unit,
+    onToggleMirrorSelfie: () -> Unit = {},
+    onToggleScreenFlash: () -> Unit = {},
+    onCycleSelfTimer: () -> Unit = {},
+    onToggleGridOverlay: () -> Unit = {},
     onToggleGpuFinish: () -> Unit,
     onToggleDebugStats: () -> Unit,
     onExportDiagnostics: () -> Unit,
@@ -111,10 +115,46 @@ fun CameraScreen(
     onDismissError: () -> Unit,
     onCenterLumaSample: (Float) -> Unit = {},
     onHistogramSample: (com.takian.redmi17cam.camera.PreviewHistogramSample) -> Unit = {},
+    onMotionMadSample: (Float) -> Unit = {},
 ) {
     val context = LocalContext.current
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
     var lastLumaSampleMs by remember { mutableStateOf(0L) }
+    val prevThumbLumas = remember { FloatArray(24 * 24) }
+    var hasPrevThumb by remember { mutableStateOf(false) }
+    var timerCountdown by remember { mutableStateOf(0) }
+
+    LaunchedEffect(timerCountdown) {
+        if (timerCountdown > 0) {
+            delay(1000)
+            if (timerCountdown == 1) {
+                timerCountdown = 0
+                onShutter()
+            } else {
+                timerCountdown -= 1
+            }
+        }
+    }
+
+    val triggerShutter = {
+        if (state.selfTimerSeconds > 0 && timerCountdown == 0) {
+            timerCountdown = state.selfTimerSeconds
+        } else if (timerCountdown > 0) {
+            timerCountdown = 0
+        } else {
+            onShutter()
+        }
+    }
+
+    // Boost screen brightness briefly when front warm display fill-light is active during capture.
+    val showScreenFlash = state.isFrontCamera && state.screenFlashEnabled && state.isCapturing
+    val activity = context as? android.app.Activity
+    LaunchedEffect(showScreenFlash) {
+        val win = activity?.window ?: return@LaunchedEffect
+        val lp = win.attributes
+        lp.screenBrightness = if (showScreenFlash) 1.0f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        win.attributes = lp
+    }
 
     LaunchedEffect(focusTapPos) {
         if (focusTapPos != null) {
@@ -288,6 +328,7 @@ fun CameraScreen(
                                                 var clippedCount = 0
                                                 var idx = 0
                                                 var uIdx = 0
+                                                var madSum = 0.0
                                                 for (y in 0 until 24) {
                                                     for (x in 0 until 24) {
                                                         val p = bmp.getPixel(x, y)
@@ -298,6 +339,10 @@ fun CameraScreen(
                                                             ++clippedCount
                                                         }
                                                         val lum = (0.2126 * rI + 0.7152 * gI + 0.0722 * bI).toFloat() / 255f
+                                                        if (hasPrevThumb) {
+                                                            madSum += kotlin.math.abs(lum - prevThumbLumas[idx])
+                                                        }
+                                                        prevThumbLumas[idx] = lum
                                                         lumas[idx++] = lum
                                                         sumAll += lum
                                                         if (y < 12) {
@@ -308,6 +353,11 @@ fun CameraScreen(
                                                             ++cntCenter
                                                         }
                                                     }
+                                                }
+                                                if (hasPrevThumb) {
+                                                    onMotionMadSample((madSum / lumas.size).toFloat())
+                                                } else {
+                                                    hasPrevThumb = true
                                                 }
                                                 bmp.recycle()
                                                 lumas.sort()
@@ -334,6 +384,30 @@ fun CameraScreen(
                             }
                         }
                     )
+
+                    // Optional 3x3 rule-of-thirds composition grid.
+                    if (state.showGridOverlay) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val lineColor = Color(0x55FFFFFF)
+                            val w = size.width
+                            val h = size.height
+                            drawLine(lineColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1.dp.toPx())
+                            drawLine(lineColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.dp.toPx())
+                            drawLine(lineColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.dp.toPx())
+                            drawLine(lineColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1.dp.toPx())
+                        }
+                    }
+
+                    // Self-timer countdown overlay
+                    if (timerCountdown > 0) {
+                        Text(
+                            text = "$timerCountdown",
+                            color = Color.White,
+                            fontSize = 72.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
 
                     // Tap-to-focus reticle
                     focusTapPos?.let { pos ->
@@ -589,16 +663,27 @@ fun CameraScreen(
                     }
                 }
 
-                // Shutter button (unlocks immediately once RAW frames are captured!)
+                // Shutter button with Night/burst "Hold still" progress ring
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(78.dp)
                         .clip(CircleShape)
                         .border(4.dp, Color.White, CircleShape)
-                        .clickable(enabled = !state.isCapturing) { onShutter() }
+                        .clickable(enabled = !state.isCapturing) { triggerShutter() }
                 ) {
+                    if (state.isCapturing && state.burstTotalFrames > 0) {
+                        val prog = (state.burstCurrentFrame.toFloat() / state.burstTotalFrames.toFloat()).coerceIn(0.05f, 1f)
+                        CircularProgressIndicator(
+                            progress = { prog },
+                            modifier = Modifier.fillMaxSize(),
+                            strokeWidth = 4.dp,
+                            color = AccentAmber,
+                            trackColor = Color.Transparent,
+                        )
+                    }
                     val innerColor = when {
+                        timerCountdown > 0 -> Color(0xFFFF8A65)
                         state.isCapturing -> AccentAmber
                         state.captureMode == CaptureMode.NIGHT -> Color(0xFFE3C565)
                         else -> Color.White
@@ -646,6 +731,15 @@ fun CameraScreen(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 )
             }
+        }
+
+        // Warm ~4500K display fill-light (screen flash) for dim front selfies.
+        if (showScreenFlash) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xEEFFF1DD))
+            )
         }
     }
 
@@ -705,6 +799,40 @@ fun CameraScreen(
                     checked = state.ultraHdrEnabled,
                     onCheckedChange = { onToggleUltraHdr() }
                 )
+                Spacer(Modifier.height(10.dp))
+                SettingToggleRow(
+                    title = "Mirror selfies",
+                    subtitle = "Save front-camera photos as previewed (off keeps text readable)",
+                    checked = state.mirrorSelfieEnabled,
+                    onCheckedChange = { onToggleMirrorSelfie() }
+                )
+                Spacer(Modifier.height(10.dp))
+                SettingToggleRow(
+                    title = "Screen flash (front)",
+                    subtitle = "Uses warm ~4500K display fill-light during dim selfies",
+                    checked = state.screenFlashEnabled,
+                    onCheckedChange = { onToggleScreenFlash() }
+                )
+                Spacer(Modifier.height(10.dp))
+                SettingToggleRow(
+                    title = "3×3 composition grid",
+                    subtitle = "Shows subtle rule-of-thirds guides in the viewfinder",
+                    checked = state.showGridOverlay,
+                    onCheckedChange = { onToggleGridOverlay() }
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Self-timer", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    FilterChip(
+                        selected = state.selfTimerSeconds > 0,
+                        onClick = onCycleSelfTimer,
+                        label = { Text(if (state.selfTimerSeconds == 0) "Off" else "${state.selfTimerSeconds}s") }
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 SettingToggleRow(
                     title = "Show ISP debug stats",

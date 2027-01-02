@@ -131,6 +131,10 @@ data class CameraUiState(
     val detailPreset: DetailPreset = DetailPreset.BALANCED,
     val ultraHdrEnabled: Boolean = false,
     val saveDngEnabled: Boolean = false,
+    val mirrorSelfieEnabled: Boolean = true,
+    val screenFlashEnabled: Boolean = false,
+    val selfTimerSeconds: Int = 0, // 0, 3, 10
+    val showGridOverlay: Boolean = false,
     val useGpuFinish: Boolean = true,
     val showDebugStats: Boolean = false,
     val frameCountOverride: Int = 0, // 0 = automatic per mode/camera
@@ -141,6 +145,8 @@ data class CameraUiState(
     val hasFlash: Boolean = true,
     val hasMacroFocus: Boolean = true,
     val isCapturing: Boolean = false,
+    val burstCurrentFrame: Int = 0,
+    val burstTotalFrames: Int = 0,
     val isProcessing: Boolean = false,
     val processingQueueCount: Int = 0,
     val statusMessage: String = "",

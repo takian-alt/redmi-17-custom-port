@@ -164,6 +164,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         _uiState.update { it.copy(saveDngEnabled = !it.saveDngEnabled) }
     }
 
+    fun toggleMirrorSelfie() {
+        _uiState.update { it.copy(mirrorSelfieEnabled = !it.mirrorSelfieEnabled) }
+    }
+
+    fun toggleScreenFlash() {
+        _uiState.update { it.copy(screenFlashEnabled = !it.screenFlashEnabled) }
+    }
+
+    fun cycleSelfTimer() {
+        _uiState.update { state ->
+            val next = when (state.selfTimerSeconds) {
+                0 -> 3
+                3 -> 10
+                else -> 0
+            }
+            state.copy(selfTimerSeconds = next)
+        }
+    }
+
+    fun toggleGridOverlay() {
+        _uiState.update { it.copy(showGridOverlay = !it.showGridOverlay) }
+    }
+
     fun toggleGpuFinish() {
         _uiState.update { it.copy(useGpuFinish = !it.useGpuFinish) }
     }
@@ -224,6 +247,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         controller.updatePreviewHistogram(sample)
     }
 
+    fun onPreviewMotionMad(mad01: Float) {
+        controller.updatePreviewMotionMad(mad01)
+    }
+
     fun onShutterPressed(deviceRotationDeg: Int) {
         val state = _uiState.value
         if (state.isCapturing) return
@@ -265,10 +292,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onBurstProgress(currentFrame: Int, totalFrames: Int) {
         _uiState.update {
+            val isNight = it.captureMode == CaptureMode.NIGHT
             it.copy(
                 isCapturing = currentFrame < totalFrames,
+                burstCurrentFrame = currentFrame,
+                burstTotalFrames = totalFrames,
                 statusMessage = if (currentFrame < totalFrames) {
-                    "Capturing $currentFrame/$totalFrames…"
+                    if (isNight) "Hold still $currentFrame/$totalFrames…" else "Capturing $currentFrame/$totalFrames…"
                 } else {
                     "Queued for HDR+…"
                 }
@@ -289,6 +319,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         _uiState.update {
             it.copy(
                 isCapturing = false,
+                burstCurrentFrame = 0,
+                burstTotalFrames = 0,
                 statusMessage = if (it.processingQueueCount == 0) "Processing in background…" else "Processing ${it.processingQueueCount + 1} photos…",
             )
         }
@@ -304,13 +336,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
                 captureMode = captureMode,
                 ultraHdrEnabled = state.ultraHdrEnabled,
                 saveDngEnabled = state.saveDngEnabled,
+                mirrorSelfie = state.mirrorSelfieEnabled,
             )
         )
     }
 
     override fun onBurstError(message: String) {
         _uiState.update {
-            it.copy(isCapturing = false, statusMessage = "", errorMessage = message)
+            it.copy(isCapturing = false, burstCurrentFrame = 0, burstTotalFrames = 0, statusMessage = "", errorMessage = message)
         }
     }
 

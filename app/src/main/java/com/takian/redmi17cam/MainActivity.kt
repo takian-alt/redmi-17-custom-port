@@ -76,6 +76,10 @@ class MainActivity : ComponentActivity() {
                     onSelectDetailPreset = viewModel::setDetailPreset,
                     onToggleUltraHdr = viewModel::toggleUltraHdr,
                     onToggleSaveDng = viewModel::toggleSaveDng,
+                    onToggleMirrorSelfie = viewModel::toggleMirrorSelfie,
+                    onToggleScreenFlash = viewModel::toggleScreenFlash,
+                    onCycleSelfTimer = viewModel::cycleSelfTimer,
+                    onToggleGridOverlay = viewModel::toggleGridOverlay,
                     onToggleGpuFinish = viewModel::toggleGpuFinish,
                     onToggleDebugStats = viewModel::toggleDebugStats,
                     onExportDiagnostics = viewModel::exportDiagnostics,
@@ -86,6 +90,7 @@ class MainActivity : ComponentActivity() {
                     onDismissError = viewModel::clearError,
                     onCenterLumaSample = viewModel::onPreviewCenterLuma,
                     onHistogramSample = viewModel::onPreviewHistogram,
+                    onMotionMadSample = viewModel::onPreviewMotionMad,
                 )
             }
         }
