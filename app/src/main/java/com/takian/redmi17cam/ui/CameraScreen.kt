@@ -116,6 +116,7 @@ fun CameraScreen(
     onCenterLumaSample: (Float) -> Unit = {},
     onHistogramSample: (com.takian.redmi17cam.camera.PreviewHistogramSample) -> Unit = {},
     onMotionMadSample: (Float) -> Unit = {},
+    horizonTiltDeg: Float = 0f,
 ) {
     val context = LocalContext.current
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
@@ -385,7 +386,7 @@ fun CameraScreen(
                         }
                     )
 
-                    // Optional 3x3 rule-of-thirds composition grid.
+                    // Optional 3x3 rule-of-thirds composition grid + subtle horizon level bar.
                     if (state.showGridOverlay) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val lineColor = Color(0x55FFFFFF)
@@ -395,6 +396,24 @@ fun CameraScreen(
                             drawLine(lineColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.dp.toPx())
                             drawLine(lineColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.dp.toPx())
                             drawLine(lineColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1.dp.toPx())
+
+                            val absTilt = kotlin.math.abs(horizonTiltDeg)
+                            if (absTilt <= 18f) {
+                                val isLevel = absTilt <= 1.5f
+                                val lvlColor = if (isLevel) AccentSignature else Color(0xAAFFFFFF)
+                                val cx = w * 0.5f
+                                val cy = h * 0.5f
+                                val halfLen = 42.dp.toPx()
+                                val rad = Math.toRadians(horizonTiltDeg.toDouble())
+                                val dx = (kotlin.math.cos(rad) * halfLen).toFloat()
+                                val dy = (kotlin.math.sin(rad) * halfLen).toFloat()
+                                drawLine(
+                                    color = lvlColor,
+                                    start = Offset(cx - dx, cy - dy),
+                                    end = Offset(cx + dx, cy + dy),
+                                    strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.5.dp.toPx(),
+                                )
+                            }
                         }
                     }
 

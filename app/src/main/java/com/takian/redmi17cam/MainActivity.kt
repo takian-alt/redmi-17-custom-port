@@ -3,6 +3,10 @@ package com.takian.redmi17cam
 import android.Manifest
 import android.content.ComponentCallbacks2
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.OrientationEventListener
@@ -16,6 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.takian.redmi17cam.ui.CameraScreen
 import com.takian.redmi17cam.ui.CameraViewModel
@@ -25,6 +31,23 @@ class MainActivity : ComponentActivity() {
     private val viewModel: CameraViewModel by viewModels()
     @Volatile private var physicalRotationDeg: Int = 0
     private var orientationListener: OrientationEventListener? = null
+    private var sensorManager: SensorManager? = null
+    private var accelSensor: Sensor? = null
+    private var levelTiltDeg by mutableFloatStateOf(0f)
+    private val accelListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val x = event.values[0]
+            val y = event.values[1]
+            val z = event.values[2]
+            // Ignore near-flat-on-table poses where roll angle is undefined.
+            if (kotlin.math.abs(z) > 8.5f) return
+            val deg = Math.toDegrees(kotlin.math.atan2(x.toDouble(), y.toDouble())).toFloat()
+            val snapped = ((deg + 45f) / 90f).toInt() * 90f
+            val delta = (deg - snapped).coerceIn(-45f, 45f)
+            levelTiltDeg = levelTiltDeg * 0.7f + delta * 0.3f
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -38,6 +61,8 @@ class MainActivity : ComponentActivity() {
 
         // Track hardware physical orientation (0/90/180/270) with 45-degree hysteresis so landscape
         // captures rotate accurately even when HyperOS auto-rotate is turned off.
+        sensorManager = getSystemService(SENSOR_SERVICE) as? SensorManager
+        accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
@@ -91,6 +116,7 @@ class MainActivity : ComponentActivity() {
                     onCenterLumaSample = viewModel::onPreviewCenterLuma,
                     onHistogramSample = viewModel::onPreviewHistogram,
                     onMotionMadSample = viewModel::onPreviewMotionMad,
+                    horizonTiltDeg = levelTiltDeg,
                 )
             }
         }
@@ -99,10 +125,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         orientationListener?.takeIf { it.canDetectOrientation() }?.enable()
+        accelSensor?.let { sensorManager?.registerListener(accelListener, it, SensorManager.SENSOR_DELAY_UI) }
         viewModel.onResume()
     }
 
     override fun onPause() {
+        sensorManager?.unregisterListener(accelListener)
         orientationListener?.disable()
         viewModel.onPause()
         super.onPause()
