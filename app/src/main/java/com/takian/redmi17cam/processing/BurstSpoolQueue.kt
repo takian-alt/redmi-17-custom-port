@@ -215,7 +215,16 @@ object BurstSpoolQueue {
                 p["f_${idx}_sharp"] = f.sharpnessScore.toString()
             }
             val metaFile = File(job.dir, JOB_META_FILE)
-            FileOutputStream(metaFile).use { p.store(it, "Redmi17Cam spool metadata") }
+            val tmpFile = File(job.dir, "$JOB_META_FILE.tmp")
+            FileOutputStream(tmpFile).use { fos ->
+                p.store(fos, "Redmi17Cam spool metadata")
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmpFile.renameTo(metaFile)) {
+                tmpFile.copyTo(metaFile, overwrite = true)
+                tmpFile.delete()
+            }
         }.onFailure { e ->
             Log.w(TAG, "Failed persisting spool metadata for ${job.id}", e)
         }
