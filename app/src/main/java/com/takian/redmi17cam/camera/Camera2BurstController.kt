@@ -121,6 +121,8 @@ class Camera2BurstController(
     private var burstInProgress: Boolean = false
     private val burstOrAfPending = AtomicBoolean(false)
     private var tapFocusActive: Boolean = false
+    private var activeTapMetering: Array<MeteringRectangle>? = null
+    private var tapFocusResetRunnable: Runnable? = null
     private var pendingAfRunnable: Runnable? = null
 
     // MediaTek HAL clamping verification: detect if front manual shutter/ISO gets silently clamped.
@@ -308,32 +310,90 @@ class Camera2BurstController(
     }
 
     fun tapToFocus(normX: Float, normY: Float) {
+        val handler = backgroundHandler ?: return
+        handler.post {
+            val camera = cameraDevice ?: return@post
+            val session = captureSession ?: return@post
+            val pSurface = previewSurface ?: return@post
+            val profile = activeProfile ?: return@post
+            if (!profile.hasAutoFocus || profile.maxAfRegions <= 0) return@post
+
+            val rect = computeMeteringRect(profile.activeArray, profile.sensorOrientation, normX, normY)
+            val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
+            tapFocusActive = true
+            activeTapMetering = metering
+            tapFocusResetRunnable?.let { handler.removeCallbacks(it) }
+
+            try {
+                // Keep the tapped AF/AE region active on the repeating preview request so focus doesn't revert immediately.
+                val repeatBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(pSurface)
+                    applyBaseControls(this, profile, isBurst = false, targetMode = CaptureMode.HDR_PLUS)
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                    if (profile.maxAeRegions > 0) {
+                        set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                    }
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                }
+                session.setRepeatingRequest(
+                    repeatBuilder.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult,
+                        ) {
+                            latestPreviewResult = result
+                        }
+                    },
+                    handler
+                )
+
+                val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(pSurface)
+                    applyBaseControls(this, profile, isBurst = false, targetMode = CaptureMode.HDR_PLUS)
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                    if (profile.maxAeRegions > 0) {
+                        set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                    }
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                }
+                session.capture(triggerBuilder.build(), null, handler)
+
+                // Automatically unlock and return to continuous center/face AF after 4.5s so focus never stays stuck.
+                val resetTask = Runnable {
+                    resetTapFocusLocked()
+                }
+                tapFocusResetRunnable = resetTask
+                handler.postDelayed(resetTask, TAP_FOCUS_RESET_MS)
+            } catch (e: Exception) {
+                Log.w(TAG, "tapToFocus failed", e)
+                resetTapFocusLocked()
+            }
+        }
+    }
+
+    private fun resetTapFocusLocked() {
+        tapFocusResetRunnable = null
+        if (!tapFocusActive) return
+        tapFocusActive = false
+        activeTapMetering = null
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
         val pSurface = previewSurface ?: return
         val profile = activeProfile ?: return
         val handler = backgroundHandler ?: return
-        if (!profile.hasAutoFocus || profile.maxAfRegions <= 0) return
-
-        val rect = computeMeteringRect(profile.activeArray, profile.sensorOrientation, normX, normY)
-        val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
-        tapFocusActive = true
-
-        try {
-            val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        runCatching {
+            val cancelBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(pSurface)
                 applyBaseControls(this, profile, isBurst = false, targetMode = CaptureMode.HDR_PLUS)
-                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-                if (profile.maxAeRegions > 0) {
-                    set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-                }
-                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
             }
-            session.capture(triggerBuilder.build(), null, handler)
-        } catch (e: Exception) {
-            Log.w(TAG, "tapToFocus failed", e)
+            session.capture(cancelBuilder.build(), null, handler)
         }
+        updateRepeatingPreview()
     }
 
     private fun updateRepeatingPreview() {
@@ -840,6 +900,17 @@ class Camera2BurstController(
             )
         }
 
+        // Keep tapped AF/AE metering active on burst requests while tapFocusActive is set.
+        val tapMeter = activeTapMetering
+        if (tapFocusActive && tapMeter != null) {
+            if (profile.hasAutoFocus && profile.maxAfRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, tapMeter)
+            }
+            if (profile.maxAeRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, tapMeter)
+            }
+        }
+
         // Default center 40% AF region when no tap-to-focus is active (avoids close bottom-edge lock).
         if (!tapFocusActive && profile.hasAutoFocus && profile.maxAfRegions > 0) {
             val arr = profile.activeArray
@@ -1124,7 +1195,10 @@ class Camera2BurstController(
         } catch (_: Exception) {
         }
         rawImageReader = null
+        tapFocusResetRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        tapFocusResetRunnable = null
         tapFocusActive = false
+        activeTapMetering = null
         try {
             previewSurface?.release()
         } catch (_: Exception) {
@@ -1177,5 +1251,6 @@ class Camera2BurstController(
         private const val TAG = "Redmi17Cam"
         private const val BURST_WATCHDOG_MS = 2500L
         private const val AF_SETTLE_TIMEOUT_MS = 350L
+        private const val TAP_FOCUS_RESET_MS = 4500L
     }
 }
