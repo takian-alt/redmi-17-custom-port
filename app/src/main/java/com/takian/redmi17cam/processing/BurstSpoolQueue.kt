@@ -15,8 +15,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.Properties
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -62,6 +65,7 @@ data class ProcessingQueueState(
 object BurstSpoolQueue {
     private const val TAG = "BurstSpoolQueue"
     private const val SPOOL_ROOT_NAME = "burst_spool"
+    private const val JOB_META_FILE = "job_meta.properties"
     private const val MIN_FREE_BYTES_FOR_SPOOL = 220L * 1024L * 1024L
     const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
     private const val ORPHAN_STALE_MS = 24L * 60L * 60L * 1000L // 24h retention for unprocessed spools
@@ -84,7 +88,7 @@ object BurstSpoolQueue {
     fun hasEnoughSpace(context: Context): Boolean =
         spoolRoot(context).usableSpace > MIN_FREE_BYTES_FOR_SPOOL
 
-    fun cleanupOrphans(context: Context) {
+    fun cleanupOrphans(context: Context, availableCameras: List<CameraDeviceProfile> = emptyList()) {
         val root = File(context.cacheDir, SPOOL_ROOT_NAME)
         if (!root.exists()) return
         val now = System.currentTimeMillis()
@@ -94,25 +98,47 @@ object BurstSpoolQueue {
                 return@forEach
             }
             val refFrame = File(child, "frame_00.raw")
+            val metaFile = File(child, JOB_META_FILE)
             val hasValidRef = refFrame.exists() && refFrame.length() > 0L
             val ageMs = now - child.lastModified()
             if (!hasValidRef || ageMs > ORPHAN_STALE_MS) {
                 Log.i(TAG, "Cleaning stale/partial spool ${child.name} (hasRef=$hasValidRef, ageMin=${ageMs / 60_000L})")
                 runCatching { child.deleteRecursively() }
-            } else {
-                Log.i(TAG, "Preserving recent unprocessed spool ${child.name} (ageMin=${ageMs / 60_000L})")
+                return@forEach
+            }
+            if (availableCameras.isNotEmpty() && metaFile.exists()) {
+                val restored = loadPersistedJob(child, availableCameras)
+                if (restored != null) {
+                    Log.i(TAG, "Resuming interrupted RAW spool ${restored.id} (${restored.frames.size} frames)")
+                    enqueueInternal(context, restored, persistMeta = false)
+                } else {
+                    Log.w(TAG, "Deleting unreadable orphan spool ${child.name}")
+                    runCatching { child.deleteRecursively() }
+                }
+            } else if (!metaFile.exists()) {
+                Log.i(TAG, "Deleting legacy spool without metadata ${child.name}")
+                runCatching { child.deleteRecursively() }
             }
         }
     }
 
     fun enqueue(context: Context, job: SpooledBurstJob) {
+        enqueueInternal(context, job, persistMeta = true)
+    }
+
+    private fun enqueueInternal(context: Context, job: SpooledBurstJob, persistMeta: Boolean) {
         val appCtx = context.applicationContext
         if (totalPending.get() >= MAX_QUEUED_JOBS) {
             // UI shutter is already disabled when full; reject race safely without deleting an earlier shot.
             Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); rejecting incoming burst to avoid losing earlier waiting shot")
-            runCatching { job.dir.deleteRecursively() }
+            if (persistMeta) {
+                runCatching { job.dir.deleteRecursively() }
+            }
             _state.update { it.copy(lastError = "Queue full — wait for current shot to finish.") }
             return
+        }
+        if (persistMeta) {
+            persistJobMeta(job)
         }
         queue.add(job)
         val count = totalPending.incrementAndGet()
@@ -125,6 +151,137 @@ object BurstSpoolQueue {
         }
         ProcessingForegroundService.startOrUpdate(appCtx, count)
         startWorkerIfNeeded(appCtx)
+    }
+
+    private fun persistJobMeta(job: SpooledBurstJob) {
+        runCatching {
+            val m = job.meta
+            val p = Properties()
+            p["id"] = job.id
+            p["cameraId"] = job.cameraProfile.cameraId
+            p["captureMode"] = job.captureMode.name
+            p["colorProfile"] = job.colorProfile.name
+            p["ultraHdr"] = job.ultraHdrEnabled.toString()
+            p["saveDng"] = job.saveDngEnabled.toString()
+            p["mirrorSelfie"] = job.mirrorSelfie.toString()
+            p["width"] = m.width.toString()
+            p["height"] = m.height.toString()
+            p["cfaPattern"] = m.cfaPattern.toString()
+            p["whiteLevel"] = m.whiteLevel.toString()
+            p["blackLevel"] = m.blackLevel.joinToString(",")
+            p["wbGains"] = m.wbGains.joinToString(",")
+            p["ccm"] = m.ccm.joinToString(",")
+            p["noiseProfile"] = m.noiseProfile.joinToString(",")
+            p["noiseFromHal"] = m.noiseFromHal.toString()
+            p["lscRows"] = m.lscRows.toString()
+            p["lscCols"] = m.lscCols.toString()
+            m.lscGains?.let { p["lscGains"] = it.joinToString(",") }
+            p["iso"] = m.iso.toString()
+            p["exposureTimeNs"] = m.exposureTimeNs.toString()
+            p["rotationDeg"] = m.rotationDeg.toString()
+            p["isFront"] = m.isFront.toString()
+            p["useGpuFinish"] = m.useGpuFinish.toString()
+            p["autoLighting"] = m.autoLighting.toString()
+            p["highlightGuard"] = m.highlightGuard.toString()
+            p["detailPreset"] = m.detailPreset.toString()
+            p["zoomRatio"] = m.zoomRatio.toString()
+            p["hasFace"] = m.hasFace.toString()
+            p["faceRect"] = m.faceRect.joinToString(",")
+            p["naturalBlend"] = m.naturalBlend.toString()
+            p["dehazeBlackShift"] = m.dehazeBlackShift.toString()
+            p["telemetryComment"] = m.telemetryComment
+            p["focalLengthMm"] = m.focalLengthMm.toString()
+            p["apertureFNumber"] = m.apertureFNumber.toString()
+            p["frameCount"] = job.frames.size.toString()
+            job.frames.forEachIndexed { idx, f ->
+                p["f_${idx}_name"] = f.file.name
+                p["f_${idx}_rowStride"] = f.rowStride.toString()
+                p["f_${idx}_pixelStride"] = f.pixelStride.toString()
+                p["f_${idx}_byteSize"] = f.byteSize.toString()
+                p["f_${idx}_ts"] = f.timestampNs.toString()
+            }
+            val metaFile = File(job.dir, JOB_META_FILE)
+            FileOutputStream(metaFile).use { p.store(it, "Redmi17Cam spool metadata") }
+        }.onFailure { e ->
+            Log.w(TAG, "Failed persisting spool metadata for ${job.id}", e)
+        }
+    }
+
+    private fun loadPersistedJob(dir: File, availableCameras: List<CameraDeviceProfile>): SpooledBurstJob? {
+        return runCatching {
+            val metaFile = File(dir, JOB_META_FILE)
+            val p = Properties()
+            FileInputStream(metaFile).use { p.load(it) }
+            val cameraId = p.getProperty("cameraId") ?: return null
+            val profile = availableCameras.firstOrNull { it.cameraId == cameraId } ?: return null
+            val frameCount = p.getProperty("frameCount")?.toIntOrNull() ?: return null
+            if (frameCount <= 0) return null
+            val frames = ArrayList<SpooledFrame>(frameCount)
+            for (i in 0 until frameCount) {
+                val fName = p.getProperty("f_${i}_name") ?: return null
+                val f = File(dir, fName)
+                val expected = p.getProperty("f_${i}_byteSize")?.toIntOrNull() ?: return null
+                if (!f.exists() || f.length().toInt() != expected) return null
+                frames += SpooledFrame(
+                    file = f,
+                    rowStride = p.getProperty("f_${i}_rowStride")?.toIntOrNull() ?: return null,
+                    pixelStride = p.getProperty("f_${i}_pixelStride")?.toIntOrNull() ?: return null,
+                    byteSize = expected,
+                    timestampNs = p.getProperty("f_${i}_ts")?.toLongOrNull() ?: 0L,
+                    captureResult = null,
+                )
+            }
+            fun floats(key: String): FloatArray? {
+                val s = p.getProperty(key) ?: return null
+                if (s.isBlank()) return null
+                return s.split(",").map { it.toFloat() }.toFloatArray()
+            }
+            val meta = FrameCaptureMeta(
+                width = p.getProperty("width")!!.toInt(),
+                height = p.getProperty("height")!!.toInt(),
+                cfaPattern = p.getProperty("cfaPattern")!!.toInt(),
+                blackLevel = floats("blackLevel") ?: return null,
+                whiteLevel = p.getProperty("whiteLevel")!!.toFloat(),
+                wbGains = floats("wbGains") ?: return null,
+                ccm = floats("ccm") ?: return null,
+                noiseProfile = floats("noiseProfile") ?: FloatArray(8),
+                noiseFromHal = p.getProperty("noiseFromHal")?.toBooleanStrictOrNull() ?: false,
+                lscGains = floats("lscGains"),
+                lscRows = p.getProperty("lscRows")?.toIntOrNull() ?: 0,
+                lscCols = p.getProperty("lscCols")?.toIntOrNull() ?: 0,
+                iso = p.getProperty("iso")!!.toInt(),
+                exposureTimeNs = p.getProperty("exposureTimeNs")!!.toLong(),
+                rotationDeg = p.getProperty("rotationDeg")!!.toInt(),
+                isFront = p.getProperty("isFront")!!.toBooleanStrictOrNull() ?: profile.isFront,
+                useGpuFinish = p.getProperty("useGpuFinish")?.toBooleanStrictOrNull() ?: true,
+                autoLighting = p.getProperty("autoLighting")?.toBooleanStrictOrNull() ?: true,
+                highlightGuard = p.getProperty("highlightGuard")?.toBooleanStrictOrNull() ?: true,
+                detailPreset = p.getProperty("detailPreset")?.toIntOrNull() ?: 1,
+                zoomRatio = p.getProperty("zoomRatio")?.toFloatOrNull() ?: 1.0f,
+                hasFace = p.getProperty("hasFace")?.toBooleanStrictOrNull() ?: false,
+                faceRect = floats("faceRect") ?: FloatArray(4),
+                naturalBlend = p.getProperty("naturalBlend")?.toFloatOrNull() ?: 0f,
+                dehazeBlackShift = p.getProperty("dehazeBlackShift")?.toFloatOrNull() ?: 0f,
+                telemetryComment = p.getProperty("telemetryComment") ?: "",
+                focalLengthMm = p.getProperty("focalLengthMm")?.toFloatOrNull() ?: profile.focalLengthMm,
+                apertureFNumber = p.getProperty("apertureFNumber")?.toFloatOrNull() ?: profile.apertureFNumber,
+                captureResult = null,
+            )
+            SpooledBurstJob(
+                id = p.getProperty("id") ?: dir.name,
+                dir = dir,
+                frames = frames,
+                meta = meta,
+                cameraProfile = profile,
+                colorProfile = ColorProfile.valueOf(p.getProperty("colorProfile") ?: ColorProfile.SIGNATURE.name),
+                captureMode = CaptureMode.valueOf(p.getProperty("captureMode") ?: CaptureMode.HDR_PLUS.name),
+                ultraHdrEnabled = p.getProperty("ultraHdr")?.toBooleanStrictOrNull() ?: false,
+                saveDngEnabled = p.getProperty("saveDng")?.toBooleanStrictOrNull() ?: false,
+                mirrorSelfie = p.getProperty("mirrorSelfie")?.toBooleanStrictOrNull() ?: true,
+            )
+        }.onFailure { e ->
+            Log.w(TAG, "Failed loading persisted spool ${dir.name}", e)
+        }.getOrNull()
     }
 
     fun clearLastError() {

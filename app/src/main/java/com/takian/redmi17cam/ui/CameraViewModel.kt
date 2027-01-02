@@ -37,7 +37,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
     init {
-        BurstSpoolQueue.cleanupOrphans(application)
+        BurstSpoolQueue.cleanupOrphans(application, controller.cameras)
         viewModelScope.launch {
             BurstSpoolQueue.state.collect { q ->
                 _uiState.update { state ->
