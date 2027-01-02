@@ -530,6 +530,29 @@ class Camera2BurstController(
         }
     }
 
+    private fun computeNightMainExposure(profile: CameraDeviceProfile): Pair<Long, Int>? {
+        val expRange = profile.exposureRangeNs ?: return null
+        val isoRange = profile.isoRange ?: return null
+        val prevResult = latestPreviewResult
+        val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_333_333L
+        val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 800
+        val maxShutterNs = 100_000_000L // 100ms = clean 10ms multiple for 50 Hz anti-banding
+        val maxIso = if (profile.isFront) 4800 else 4000
+        val boostMul = AutoSceneController.computeNightBoostMultiplier(latestHistogramSample, prevIso)
+
+        val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
+        val rawTargetExp = (prevExp.toDouble() * boostMul).toLong()
+            .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
+        val targetExp = if (rawTargetExp >= 20_000_000L) {
+            ((rawTargetExp / 10_000_000L) * 10_000_000L).coerceAtLeast(expRange.lower)
+        } else {
+            rawTargetExp
+        }
+        val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
+        val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+        return targetExp to targetIso
+    }
+
     private fun isAfSettled(result: TotalCaptureResult?): Boolean {
         val state = result?.get(CaptureResult.CONTROL_AF_STATE) ?: return true
         return state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
@@ -653,13 +676,14 @@ class Camera2BurstController(
             val prevExpHdr = latestPreviewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val prevIsoHdr = latestPreviewResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val flashRequested = profile.hasFlash && currentFlashMode != FlashMode.OFF
+            val nightMainExp = if (mode == CaptureMode.NIGHT && !flashRequested) computeNightMainExposure(profile) else null
             val frontClipPct = latestHistogramSample?.clippedPct ?: 0f
             val wantFrontBracket = profile.isFront && frontClipPct.isFinite() && frontClipPct > 1.5f
             val wantUnderexpBracket = (mode == CaptureMode.HDR_PLUS && (!profile.isFront || wantFrontBracket) &&
                 !flashRequested && currentEvIndex == 0 && numFrames >= 5 &&
                 prevExpHdr > 0L && prevIsoHdr > 0 && profile.exposureRangeNs != null)
             val wantNightShortBracket = (mode == CaptureMode.NIGHT && !flashRequested &&
-                numFrames >= 5 && prevExpHdr > 0L && prevIsoHdr > 0 && profile.exposureRangeNs != null)
+                numFrames >= 5 && nightMainExp != null && profile.exposureRangeNs != null && profile.isoRange != null)
             for (i in 0 until numFrames) {
                 val isBracketFrame = wantUnderexpBracket && (i == numFrames - 1)
                 val isNightShortFrame = wantNightShortBracket && (i >= numFrames - 2)
@@ -677,18 +701,26 @@ class Camera2BurstController(
                         set(CaptureRequest.SENSOR_SENSITIVITY, prevIsoHdr)
                     } else if (isNightShortFrame) {
                         val expRange = profile.exposureRangeNs!!
-                        // 1/4x and 1/6x short-exposure highlight frames for lit streets/lamps, snapped to 10ms multiples when >= 20ms.
-                        val div = if (i == numFrames - 1) 6L else 4L
-                        val rawShort = (maxOf(prevExpHdr, 40_000_000L) / div).coerceIn(expRange.lower, expRange.upper)
-                        val shortExp = if (rawShort >= 20_000_000L) {
-                            ((rawShort / 10_000_000L) * 10_000_000L).coerceAtLeast(expRange.lower)
+                        val isoRange = profile.isoRange!!
+                        val (mainExpNs, mainIso) = nightMainExp!!
+                        // Compute 1/4x and 1/6x directly from MAIN Night burst (exp * ISO), NOT preview!
+                        // Guarantees total ratio stays strictly within the 6.5x float HDR merger limit.
+                        val div = if (i == numFrames - 1) 6.0 else 4.0
+                        val targetShortTotal = (mainExpNs.toDouble() * mainIso.toDouble()) / div
+                        val rawShortExp = (mainExpNs.toDouble() / div).toLong()
+                            .coerceIn(expRange.lower, expRange.upper)
+                        val shortExp = if (rawShortExp >= 20_000_000L) {
+                            ((rawShortExp / 10_000_000L) * 10_000_000L).coerceAtLeast(expRange.lower)
                         } else {
-                            rawShort
+                            rawShortExp
                         }
+                        val shortIso = (targetShortTotal / shortExp.toDouble())
+                            .roundToInt()
+                            .coerceIn(isoRange.lower, isoRange.upper)
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, shortExp)
                         set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(shortExp + 2_000_000L, 33_333_333L))
-                        set(CaptureRequest.SENSOR_SENSITIVITY, prevIsoHdr)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, shortIso)
                     }
                     if (mode == CaptureMode.HDR_PLUS && profile.supportsZsl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         set(CaptureRequest.CONTROL_ENABLE_ZSL, true)
@@ -1009,26 +1041,9 @@ class Camera2BurstController(
         // Night mode: highlight-aware boost (1.2x-1.6x on lit urban streets; 2.5x-3.5x on pitch-dark scenes),
         // snapped strictly to clean 10ms multiples (max 100ms) for 50 Hz LED/streetlamp anti-banding.
         if (isBurst && targetMode == CaptureMode.NIGHT && !flashRequested) {
-            val prevResult = latestPreviewResult
-            val expRange = profile.exposureRangeNs
-            val isoRange = profile.isoRange
-            val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 33_333_333L
-            val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 800
-            val maxShutterNs = 100_000_000L // 100ms = clean 10ms multiple for 50 Hz anti-banding
-            val maxIso = if (profile.isFront) 4800 else 4000
-            val boostMul = AutoSceneController.computeNightBoostMultiplier(latestHistogramSample, prevIso)
-
-            if (expRange != null && isoRange != null) {
-                val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
-                val rawTargetExp = (prevExp.toDouble() * boostMul).toLong()
-                    .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
-                val targetExp = if (rawTargetExp >= 20_000_000L) {
-                    ((rawTargetExp / 10_000_000L) * 10_000_000L).coerceAtLeast(expRange.lower)
-                } else {
-                    rawTargetExp
-                }
-                val neededIso = (targetTotal / targetExp.toDouble()).roundToInt()
-                val targetIso = neededIso.coerceIn(isoRange.lower, minOf(isoRange.upper, maxIso))
+            val nightMain = computeNightMainExposure(profile)
+            if (nightMain != null) {
+                val (targetExp, targetIso) = nightMain
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
                 builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(targetExp + 2_000_000L, 33_333_333L))
