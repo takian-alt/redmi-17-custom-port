@@ -664,13 +664,14 @@ fun CameraScreen(
                 }
 
                 // Shutter button with Night/burst "Hold still" progress ring
+                val shutterEnabled = !state.isCapturing && !state.isQueueFull
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(78.dp)
                         .clip(CircleShape)
-                        .border(4.dp, Color.White, CircleShape)
-                        .clickable(enabled = !state.isCapturing) { triggerShutter() }
+                        .border(4.dp, if (state.isQueueFull) Color(0xFF777777) else Color.White, CircleShape)
+                        .clickable(enabled = shutterEnabled) { triggerShutter() }
                 ) {
                     if (state.isCapturing && state.burstTotalFrames > 0) {
                         val prog = (state.burstCurrentFrame.toFloat() / state.burstTotalFrames.toFloat()).coerceIn(0.05f, 1f)
@@ -683,6 +684,7 @@ fun CameraScreen(
                         )
                     }
                     val innerColor = when {
+                        state.isQueueFull -> Color(0xFF5A5A5A)
                         timerCountdown > 0 -> Color(0xFFFF8A65)
                         state.isCapturing -> AccentAmber
                         state.captureMode == CaptureMode.NIGHT -> Color(0xFFE3C565)

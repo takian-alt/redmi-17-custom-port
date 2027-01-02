@@ -41,8 +41,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
         viewModelScope.launch {
             BurstSpoolQueue.state.collect { q ->
                 _uiState.update { state ->
+                    val full = q.pendingCount >= BurstSpoolQueue.MAX_QUEUED_JOBS
                     val status = when {
                         state.isCapturing -> state.statusMessage
+                        full -> "Queue full — finishing previous shot…"
                         q.pendingCount > 0 -> if (q.pendingCount == 1) "Processing in background…" else "Processing ${q.pendingCount} photos…"
                         q.lastStatus.isNotEmpty() -> q.lastStatus
                         else -> state.statusMessage
@@ -50,6 +52,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
                     state.copy(
                         isProcessing = q.pendingCount > 0,
                         processingQueueCount = q.pendingCount,
+                        isQueueFull = full,
                         statusMessage = status,
                         lastSavedUri = q.lastSavedUri ?: state.lastSavedUri,
                         lastStats = q.lastStats ?: state.lastStats,
@@ -253,7 +256,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application),
 
     fun onShutterPressed(deviceRotationDeg: Int) {
         val state = _uiState.value
-        if (state.isCapturing) return
+        if (state.isCapturing || state.isQueueFull || BurstSpoolQueue.isQueueFull()) return
         _uiState.update { it.copy(isCapturing = true, statusMessage = "Capturing…", errorMessage = null) }
         controller.captureBurst(
             mode = state.captureMode,

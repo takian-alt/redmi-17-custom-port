@@ -149,6 +149,7 @@ data class CameraUiState(
     val burstTotalFrames: Int = 0,
     val isProcessing: Boolean = false,
     val processingQueueCount: Int = 0,
+    val isQueueFull: Boolean = false,
     val statusMessage: String = "",
     val lastSavedUri: Uri? = null,
     val lastStats: IspStats? = null,

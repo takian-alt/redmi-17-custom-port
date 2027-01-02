@@ -63,7 +63,7 @@ object BurstSpoolQueue {
     private const val TAG = "BurstSpoolQueue"
     private const val SPOOL_ROOT_NAME = "burst_spool"
     private const val MIN_FREE_BYTES_FOR_SPOOL = 220L * 1024L * 1024L
-    private const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
+    const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
     private const val ORPHAN_STALE_MS = 24L * 60L * 60L * 1000L // 24h retention for unprocessed spools
 
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -78,6 +78,8 @@ object BurstSpoolQueue {
 
     fun spoolRoot(context: Context): File =
         File(context.cacheDir, SPOOL_ROOT_NAME).apply { if (!exists()) mkdirs() }
+
+    fun isQueueFull(): Boolean = totalPending.get() >= MAX_QUEUED_JOBS
 
     fun hasEnoughSpace(context: Context): Boolean =
         spoolRoot(context).usableSpace > MIN_FREE_BYTES_FOR_SPOOL
@@ -105,20 +107,12 @@ object BurstSpoolQueue {
 
     fun enqueue(context: Context, job: SpooledBurstJob) {
         val appCtx = context.applicationContext
-        var evictedOldest = false
-        while (totalPending.get() >= MAX_QUEUED_JOBS) {
-            val oldest = queue.poll()
-            if (oldest != null) {
-                Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); evicting oldest queued burst ${oldest.id} to keep newest shot")
-                runCatching { oldest.dir.deleteRecursively() }
-                totalPending.decrementAndGet()
-                evictedOldest = true
-            } else {
-                Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS) with no waiting jobs to evict; dropping incoming burst to protect 4GB RAM")
-                runCatching { job.dir.deleteRecursively() }
-                _state.update { it.copy(lastError = "Processing busy—please wait a moment.") }
-                return
-            }
+        if (totalPending.get() >= MAX_QUEUED_JOBS) {
+            // UI shutter is already disabled when full; reject race safely without deleting an earlier shot.
+            Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); rejecting incoming burst to avoid losing earlier waiting shot")
+            runCatching { job.dir.deleteRecursively() }
+            _state.update { it.copy(lastError = "Queue full — wait for current shot to finish.") }
+            return
         }
         queue.add(job)
         val count = totalPending.incrementAndGet()
@@ -126,7 +120,7 @@ object BurstSpoolQueue {
             it.copy(
                 pendingCount = count,
                 activeLabel = if (it.activeLabel.isEmpty()) job.colorProfile.label else it.activeLabel,
-                lastError = if (evictedOldest) "Queue full — replaced oldest waiting shot." else null,
+                lastError = null,
             )
         }
         ProcessingForegroundService.startOrUpdate(appCtx, count)
