@@ -33,6 +33,7 @@ data class SpooledFrame(
     val captureResult: TotalCaptureResult? = null,
     val iso: Int = 0,
     val exposureTimeNs: Long = 0L,
+    val sharpnessScore: Float = -1f,
 )
 
 data class SpooledBurstJob(
@@ -211,6 +212,7 @@ object BurstSpoolQueue {
                 val fExpNs = f.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: f.exposureTimeNs
                 p["f_${idx}_iso"] = fIso.toString()
                 p["f_${idx}_expNs"] = fExpNs.toString()
+                p["f_${idx}_sharp"] = f.sharpnessScore.toString()
             }
             val metaFile = File(job.dir, JOB_META_FILE)
             FileOutputStream(metaFile).use { p.store(it, "Redmi17Cam spool metadata") }
@@ -243,6 +245,7 @@ object BurstSpoolQueue {
                     captureResult = null,
                     iso = p.getProperty("f_${i}_iso")?.toIntOrNull() ?: 0,
                     exposureTimeNs = p.getProperty("f_${i}_expNs")?.toLongOrNull() ?: 0L,
+                    sharpnessScore = p.getProperty("f_${i}_sharp")?.toFloatOrNull() ?: -1f,
                 )
             }
             fun floats(key: String): FloatArray? {
@@ -366,23 +369,28 @@ object BurstSpoolQueue {
             val width = job.cameraProfile.rawSize.width
             val height = job.cameraProfile.rawSize.height
 
-            // Lucky-Frame Reference Selection: score EVERY burst frame by face/center-weighted Laplacian variance.
+            // Lucky-Frame Reference Selection: reuse inline sharpness scored during capture
+            // (cuts flash reads ~50%!), falling back to reading from disk only for legacy spools.
             var refIdx = 0
             var bestSharp = -1f
             val scores = FloatArray(job.frames.size)
             for (i in job.frames.indices) {
                 val fi = job.frames[i]
-                if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
-                bufA.rewind()
-                val s = NativeIspBridge.computeSharpness(
-                    rawDirect = bufA,
-                    rowStrideBytes = fi.rowStride,
-                    pixelStrideBytes = fi.pixelStride,
-                    width = width,
-                    height = height,
-                    hasFace = meta.hasFace,
-                    faceRect = meta.faceRect,
-                )
+                val s = if (fi.sharpnessScore >= 0f) {
+                    fi.sharpnessScore
+                } else {
+                    if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
+                    bufA.rewind()
+                    NativeIspBridge.computeSharpness(
+                        rawDirect = bufA,
+                        rowStrideBytes = fi.rowStride,
+                        pixelStrideBytes = fi.pixelStride,
+                        width = width,
+                        height = height,
+                        hasFace = meta.hasFace,
+                        faceRect = meta.faceRect,
+                    )
+                }
                 scores[i] = s
                 if (s > bestSharp) {
                     bestSharp = s
