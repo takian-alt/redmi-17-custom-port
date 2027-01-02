@@ -146,7 +146,18 @@ class PhotoProcessor(private val context: Context) {
         } else {
             ExifInterface.ORIENTATION_NORMAL
         }
-        val jpegUri = saveJpeg(rotatedBitmap, "$baseName.jpg", meta, colorProfile, captureMode, exifOrient)
+        val telemetryWithMerge = com.takian.redmi17cam.camera.AutoSceneController.patchTelemetryMerge(
+            telemetry = meta.telemetryComment,
+            mergedFrames = stats.framesAccepted,
+            totalFrames = stats.framesAccepted + stats.framesRejected,
+            avgTileWeight = stats.avgTileWeight,
+        )
+        val metaWithMerge = if (telemetryWithMerge != meta.telemetryComment) {
+            meta.copy(telemetryComment = telemetryWithMerge)
+        } else {
+            meta
+        }
+        val jpegUri = saveJpeg(rotatedBitmap, "$baseName.jpg", metaWithMerge, colorProfile, captureMode, exifOrient)
         rotatedBitmap.recycle()
 
         val dngUri = if (outMergedBayer != null && meta.captureResult != null) {

@@ -1832,6 +1832,154 @@ void testAgxGreyPreservation() {
     CHECK(worstChroma <= 2, "transposed or biased AgX matrix tinted neutral highlights!");
 }
 
+void testSingleFrameHighIsoChromaFloor() {
+    std::printf("Running testSingleFrameHighIsoChromaFloor...\n");
+    constexpr int w = 256, h = 256;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = 1.30f; meta.wbGains[1] = 1.0f; meta.wbGains[2] = 1.0f; meta.wbGains[3] = 1.92f;
+    meta.ccm[0] = 1.611f; meta.ccm[1] = -0.664f; meta.ccm[2] = 0.053f;
+    meta.ccm[3] = -0.285f; meta.ccm[4] = 1.414f; meta.ccm[5] = -0.129f;
+    meta.ccm[6] = -0.250f; meta.ccm[7] = -1.074f; meta.ccm[8] = 2.324f;
+    meta.iso = 1600;
+    meta.isFront = false;
+
+    // Synthetic ISO 1600 single-frame raw image with sharp luma step at x = 128
+    // (dark neutral cabinet left: lin=0.10, bright neutral wall right: lin=0.52)
+    // plus strong shot/read + impulse magenta/green chroma spikes.
+    std::mt19937 rng(1600u);
+    std::normal_distribution<float> gNoise(0.f, 22.f); // heavy single-frame ISO 1600 sensor noise
+    std::uniform_real_distribution<float> uni(0.f, 1.f);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float lin = (x < 128) ? 0.10f : 0.52f;
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float wbInv = (c == 0) ? (1.f / 1.30f) : ((c == 3) ? (1.f / 1.92f) : 1.f);
+            float n = gNoise(rng);
+            if ((c == 0 || c == 3) && uni(rng) < 0.04f) {
+                n += (uni(rng) < 0.5f ? 110.f : -65.f); // impulse magenta/green spikes
+            }
+            const float val = 64.f + lin * wbInv * 959.f + n;
+            bayer[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::clamp(std::lround(val), 0L, 1023L));
+        }
+    }
+
+    // Measure raw input high-pass Cb/Cr std directly via simple bilinear demosaic + WB + sRGB.
+    auto rawChromaStd = [&](int x0, int x1, int y0, int y1) -> double {
+        auto srgb = [](float v) {
+            v = std::clamp(v, 0.f, 1.f);
+            return (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.f / 2.4f) - 0.055f);
+        };
+        auto cVal = [&](int x, int y, int want) {
+            float sum = 0.f; int cnt = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int xx = std::clamp(x + dx, 0, w - 1);
+                    const int yy = std::clamp(y + dy, 0, h - 1);
+                    const int cc = bayerColorIndex(meta.cfa, xx, yy);
+                    if ((want == 1 && (cc == 1 || cc == 2)) || cc == want) {
+                        const float norm = (bayer[static_cast<size_t>(yy) * w + xx] - 64.f) / 959.f;
+                        sum += norm * meta.wbGains[cc];
+                        ++cnt;
+                    }
+                }
+            }
+            return (cnt > 0) ? (sum / cnt) : 0.f;
+        };
+        std::vector<double> cbHp, crHp;
+        auto sampleCbCr = [&](int x, int y, double& cb, double& cr) {
+            const float r = srgb(cVal(x, y, 0));
+            const float g = srgb(cVal(x, y, 1));
+            const float b = srgb(cVal(x, y, 3));
+            cb = (-0.168736 * r - 0.331264 * g + 0.500000 * b) * 255.0;
+            cr = ( 0.500000 * r - 0.418688 * g - 0.081312 * b) * 255.0;
+        };
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1 - 1; ++x) {
+                double cb0, cr0, cb1, cr1;
+                sampleCbCr(x, y, cb0, cr0);
+                sampleCbCr(x + 1, y, cb1, cr1);
+                cbHp.push_back(cb1 - cb0);
+                crHp.push_back(cr1 - cr0);
+            }
+        }
+        auto stdOf = [](const std::vector<double>& v) {
+            double s = 0.0, s2 = 0.0;
+            for (double d : v) { s += d; s2 += d * d; }
+            const double m = s / v.size();
+            return std::sqrt(std::max(0.0, s2 / v.size() - m * m));
+        };
+        return 0.5 * (stdOf(cbHp) + stdOf(crHp)) / std::sqrt(2.0);
+    };
+
+    auto rgbChromaStd = [&](const std::vector<uint8_t>& rgb, int x0, int x1, int y0, int y1) -> double {
+        std::vector<double> cbHp, crHp;
+        auto cbcrAt = [&](int x, int y, double& cb, double& cr) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            const double r = rgb[i + 0], g = rgb[i + 1], b = rgb[i + 2];
+            cb = -0.168736 * r - 0.331264 * g + 0.500000 * b;
+            cr =  0.500000 * r - 0.418688 * g - 0.081312 * b;
+        };
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1 - 1; ++x) {
+                double cb0, cr0, cb1, cr1;
+                cbcrAt(x, y, cb0, cr0);
+                cbcrAt(x + 1, y, cb1, cr1);
+                cbHp.push_back(cb1 - cb0);
+                crHp.push_back(cr1 - cr0);
+            }
+        }
+        auto stdOf = [](const std::vector<double>& v) {
+            double s = 0.0, s2 = 0.0;
+            for (double d : v) { s += d; s2 += d * d; }
+            const double m = s / v.size();
+            return std::sqrt(std::max(0.0, s2 / v.size() - m * m));
+        };
+        return 0.5 * (stdOf(cbHp) + stdOf(crHp)) / std::sqrt(2.0);
+    };
+
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    BurstStats st;
+    st.framesAccepted = 1; // Explicit single-frame fallback (effectiveIso = 1600)
+    st.avgTileWeight = 1.0f;
+    CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgb.data(), nullptr, 0, 0, st), "high-ISO single-frame finish failed");
+
+    const double inStd = rawChromaStd(32, 112, 48, 208);
+    const double outStd = rgbChromaStd(rgb, 32, 112, 48, 208);
+    const double dropPct = (1.0 - outStd / std::max(1e-6, inStd)) * 100.0;
+    std::printf("  ISO 1600 single-frame dark Cb/Cr high-pass std: %.2f -> %.2f (%.1f%% drop)\n",
+                inStd, outStd, dropPct);
+    CHECK(dropPct >= 75.0, "expected >= 75% Cb/Cr high-pass std drop on ISO 1600 single-frame noise!");
+
+    // Check chroma does NOT bleed across sharp luma step (colored dark panel left vs neutral bright right).
+    std::vector<uint16_t> bayerStep(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float wbInv = (c == 0) ? (1.f / 1.30f) : ((c == 3) ? (1.f / 1.92f) : 1.f);
+            float lin = 0.52f; // neutral bright right half
+            if (x < 128) {
+                lin = (c == 0) ? 0.28f : ((c == 3) ? 0.04f : 0.06f); // saturated dark red left half
+            }
+            bayerStep[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + lin * wbInv * 959.f), 0L, 1023L));
+        }
+    }
+    std::vector<uint8_t> rgbStep(static_cast<size_t>(w) * h * 3);
+    CHECK(runFinishIsp(bayerStep.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbStep.data(), nullptr, 0, 0, st), "step bleed finish failed");
+    const size_t iRight = (static_cast<size_t>(128) * w + 132) * 3; // just 4 px past step!
+    const int bleedRg = std::abs(static_cast<int>(rgbStep[iRight + 0]) - static_cast<int>(rgbStep[iRight + 1]));
+    const int bleedBg = std::abs(static_cast<int>(rgbStep[iRight + 2]) - static_cast<int>(rgbStep[iRight + 1]));
+    std::printf("  Luma-step chroma bleed (4px into neutral wall): |R-G|=%d |B-G|=%d\n", bleedRg, bleedBg);
+    CHECK(bleedRg <= 8 && bleedBg <= 8, "chroma bled across sharp luma step!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1878,6 +2026,7 @@ int main(int argc, char** argv) {
     testSceneLutPresetsAndBlend();
     testWristRoll4DofAlignment();
     testAgxGreyPreservation();
+    testSingleFrameHighIsoChromaFloor();
     if (runBench) {
         bench4kMemory();
     }

@@ -140,7 +140,8 @@ struct ProfileParams {
     float sharpenHaloClamp;   // Max per-pixel sharpen delta in [0, 1]
     int chromaDenoisePasses;  // Multi-scale YUV chroma passes (stronger Cb/Cr cleanup, light Y!)
     float chromaDenoiseSigma; // Range sigma in perceptual sRGB YUV space
-    float shadowChromaSigma;  // Extra wide-radius shadow-only Cb/Cr bilateral sigma (front selfie darks)
+    float shadowChromaSigma;  // Extra wide-radius shadow-only Cb/Cr bilateral sigma (front selfie darks / high effISO)
+    bool chromaMedianPrepass; // 3x3 U/V median pre-pass when effectiveIso > 1000 (kills impulse chroma spikes)
     float lumaDenoiseStrength;// Light edge-aware 5x5 luma denoise scale (preserves texture!)
     float atrousLumaScale;    // Scale factor for Pass 1 (9x9 À-Trous) medium-frequency mottle denoise
     float wienerC;            // Wiener frequency shrinkage aggressiveness (1.0 HDR+, 1.4 Night)
@@ -330,6 +331,23 @@ inline ProfileParams getProfileParams(ColorProfile profile,
     p.mergeFactor = 380.f * noiseScale;
     p.mergeMinDist = 750.f * noiseScale;
     p.mergeMaxDist = 2900.f * noiseScale;
+
+    // Effective-ISO scaling (P0-2 + P1-N2): accounts for actual merged frame count so parallax/single-frame
+    // fallbacks and high-ISO HDR+ shots (e.g. ISO 1657 1/8 or ISO 3212) stay chroma-clean while leaving
+    // low-ISO merged RearSignatureConfig/FrontSignatureConfig baselines bit-for-bit untouched.
+    const float effIso = static_cast<float>(std::max(50, iso)) / std::sqrt(std::max(1.0f, effMergedFrames));
+    if (!isFront && mode == CaptureMode::HDR_PLUS && effIso > 500.f) {
+        const float hiT = std::clamp((effIso - 500.f) / 1100.f, 0.f, 2.0f);
+        p.chromaDenoisePasses = std::max(p.chromaDenoisePasses, 3);
+        p.chromaDenoiseSigma = std::max(p.chromaDenoiseSigma, 0.036f + 0.048f * hiT);
+        p.shadowChromaSigma = std::max(p.shadowChromaSigma, 0.055f + 0.080f * hiT);
+    }
+    if (effIso > 1000.f) {
+        p.chromaMedianPrepass = true;
+        const float extremeT = std::clamp((effIso - 1000.f) / 1200.f, 0.f, 1.5f);
+        p.chromaDenoiseSigma = std::max(p.chromaDenoiseSigma, 0.068f + 0.034f * extremeT);
+        p.shadowChromaSigma = std::max(p.shadowChromaSigma, 0.115f + 0.065f * extremeT);
+    }
 
     return p;
 }

@@ -344,6 +344,34 @@ class AutoSceneController {
                 .replace(Regex("refIdx=\\d+"), "refIdx=${max(0, refIdx)}")
         }
 
+        /**
+         * Appends or updates actual multi-frame merge stats (`merged=X/Y;avgW=Z.ZZ`) inside EXIF
+         * TAG_USER_COMMENT so single-frame parallax/ghost fallbacks are never invisible in field logs.
+         */
+        fun patchTelemetryMerge(
+            telemetry: String,
+            mergedFrames: Int,
+            totalFrames: Int,
+            avgTileWeight: Float,
+        ): String {
+            val safeMerged = max(0, mergedFrames)
+            val safeTotal = max(safeMerged, totalFrames)
+            val safeAvgW = sanitize(avgTileWeight, 0f, 1f, 0f)
+            val mergePart = java.lang.String.format(
+                java.util.Locale.US,
+                "merged=%d/%d;avgW=%.2f",
+                safeMerged,
+                safeTotal,
+                safeAvgW,
+            )
+            if (telemetry.isEmpty()) return mergePart
+            val stripped = telemetry
+                .replace(Regex(";?merged=\\d+/\\d+"), "")
+                .replace(Regex(";?avgW=[0-9.]+"), "")
+                .trimEnd(';')
+            return if (stripped.isEmpty()) mergePart else "$stripped;$mergePart"
+        }
+
         /** Plain ASCII key=val;key=val string (avoids UTF-16 EXIF UNICODE prefix bugs). */
         fun buildTelemetryAscii(
             iso: Int,

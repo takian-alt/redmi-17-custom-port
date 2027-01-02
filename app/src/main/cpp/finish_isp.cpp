@@ -664,6 +664,18 @@ inline float applyRichContrastDeriv(float srgbVal, float strength) {
     return std::max(0.25f, 1.f + (ds - 1.f) * blend);
 }
 
+inline float median9(float a[9]) {
+    auto sw = [&](int i, int j) { if (a[i] > a[j]) std::swap(a[i], a[j]); };
+    sw(1, 2); sw(4, 5); sw(7, 8);
+    sw(0, 1); sw(3, 4); sw(6, 7);
+    sw(1, 2); sw(4, 5); sw(7, 8);
+    sw(0, 3); sw(5, 8); sw(4, 7);
+    sw(3, 6); sw(1, 4); sw(2, 5);
+    sw(4, 7); sw(4, 2); sw(6, 4);
+    sw(4, 2);
+    return a[4];
+}
+
 VulkanYuvBackend& sharedVulkanBackend() {
     static VulkanYuvBackend backend;
     return backend;
@@ -1142,6 +1154,32 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 }
             }
 
+            // 1b. 3x3 median pre-pass on Cb/Cr (U/V) when effectiveIso > 1000:
+            //     Crushes isolated 1-2px magenta/green impulse chroma spikes before bilateral filtering
+            //     while preserving luma (Y) and sharp edges identically (zero blur on text/hair!).
+            if (params.chromaMedianPrepass) {
+                std::memcpy(yuvTmp.data(), yuvStrip.data(), static_cast<size_t>(w) * bufH * 3 * sizeof(float));
+                for (int32_t ly = 1; ly < bufH - 1; ++ly) {
+                    const float* rU = yuvStrip.data() + static_cast<size_t>(ly - 1) * w * 3;
+                    const float* rC = yuvStrip.data() + static_cast<size_t>(ly) * w * 3;
+                    const float* rD = yuvStrip.data() + static_cast<size_t>(ly + 1) * w * 3;
+                    float* dst = yuvTmp.data() + static_cast<size_t>(ly) * w * 3;
+                    for (int32_t x = 1; x < w - 1; ++x) {
+                        float uVals[9], vVals[9];
+                        int k = 0;
+                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                            const int32_t col = (x + dx) * 3;
+                            uVals[k] = rU[col + 1]; vVals[k] = rU[col + 2]; ++k;
+                            uVals[k] = rC[col + 1]; vVals[k] = rC[col + 2]; ++k;
+                            uVals[k] = rD[col + 1]; vVals[k] = rD[col + 2]; ++k;
+                        }
+                        dst[x * 3 + 1] = median9(uVals);
+                        dst[x * 3 + 2] = median9(vVals);
+                    }
+                }
+                yuvStrip.swap(yuvTmp);
+            }
+
             // 2. Multi-scale À-Trous YUV chroma bilateral + noise-model-driven luma denoise.
             //    Runs on ARM Mali-G52 Vulkan compute when available, or identical CPU fallback otherwise.
             bool gpuDone = false;
@@ -1216,7 +1254,10 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                                     const float dY2 = dY * dY;
                                     const float dC2 = dU * dU + dV * dV;
 
-                                    const float wC = fastExpNeg((dY2 * 2.2f + dC2 * 3.0f) * invChromaSigma2);
+                                    // Luma-guided chroma NR: keep sharp luma edge protection (dY2 * 2.5f) while
+                                    // relaxing chroma-diff penalty (dC2 * 3.0f -> 0.65f) so high-ISO chroma spikes
+                                    // never self-lock the bilateral kernel.
+                                    const float wC = fastExpNeg((dY2 * 2.5f + dC2 * 0.65f) * invChromaSigma2);
                                     wCSum += wC;
                                     uSum += rowN[nx * 3 + 1] * wC;
                                     vSum += rowN[nx * 3 + 2] * wC;
