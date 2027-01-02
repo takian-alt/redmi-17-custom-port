@@ -14,6 +14,18 @@ object AutoSceneFlags {
     @JvmField var ENABLE_GYRO_STABILITY: Boolean = true
     @JvmField var ENABLE_AUTO_DEHAZE_CAP: Boolean = true
     @JvmField var ENABLE_DEBUG_EXIF_TELEMETRY: Boolean = true
+    // Phase B/C/D/E reversible feature flags:
+    @JvmField var ENABLE_SUBJECT_MOTION_VETO: Boolean = true
+    @JvmField var ENABLE_REAR_FACE_AF: Boolean = true
+    @JvmField var ENABLE_TRUE_HDR_GAINMAP: Boolean = true
+    @JvmField var ENABLE_SCENE_LUT_BLENDING: Boolean = false
+    @JvmField var ENABLE_ROW_BANDING_FIX: Boolean = false
+    @JvmField var ENABLE_DARK_FRAME_CAL: Boolean = false
+    @JvmField var ENABLE_STAGGERED_HDR_2EV: Boolean = false
+    @JvmField var ENABLE_MULTI_ZONE_AWB: Boolean = false
+    @JvmField var ENABLE_PSF_DECONVOLUTION: Boolean = false
+    @JvmField var ENABLE_PET_TRACKER: Boolean = false
+    @JvmField var ENABLE_PARALLAX_BOKEH: Boolean = false
 }
 
 /**
@@ -27,6 +39,8 @@ data class AutoScenePlan(
     val highlightEvBias: Float = 0f,
     /** True when rolling 300-500ms stability window (excluding last 50ms tap jolt) indicates steady hands. */
     val isSteady: Boolean = false,
+    /** True when preview frame-to-frame MAD indicates moving subjects/pets even with faces == 0. */
+    val isSubjectMoving: Boolean = false,
     /** Recommended burst frame count delta (0 = keep default, +2 when steady in low light). */
     val burstFrameDelta: Int = 0,
     /** Suggested 50 Hz-safe shutter snap (ms) for auto-Night when steady; 0 = keep default. */
@@ -64,12 +78,31 @@ class AutoSceneController {
     private var smoothNaturalBlend: Float = 0f
 
     private val motionHistory = ArrayDeque<MotionSample>()
+    private val previewMadHistory = ArrayDeque<MotionSample>()
 
     fun reset() {
         consecutiveFaceFrames = 0
         smoothNaturalBlend = 0f
         synchronized(motionHistory) {
             motionHistory.clear()
+        }
+        synchronized(previewMadHistory) {
+            previewMadHistory.clear()
+        }
+    }
+
+    /** Records preview frame-to-frame Mean Absolute Difference [0..1] for subject-motion veto (even when faces == 0). */
+    fun recordPreviewMotion(timestampMs: Long, mad01: Float) {
+        if (!mad01.isFinite()) return
+        synchronized(previewMadHistory) {
+            previewMadHistory.addLast(MotionSample(timestampMs, mad01.coerceIn(0f, 1f)))
+            val cutoff = timestampMs - 650L
+            while (previewMadHistory.isNotEmpty() && previewMadHistory.first().timestampMs < cutoff) {
+                previewMadHistory.removeFirst()
+            }
+            while (previewMadHistory.size > 32) {
+                previewMadHistory.removeFirst()
+            }
         }
     }
 
@@ -140,11 +173,14 @@ class AutoSceneController {
         ) {
             val clipPct = sanitize(histogram.clippedPct, 0f, 100f, 0f)
             val meanLuma = sanitize(histogram.meanLuma, 0f, 1f, 0f)
-            // Guard: only pull down when >1.5% clipped AND scene is bright indoor/daylight (>= 0.22),
-            // so night scenes are never darkened for a single bright bulb or streetlamp.
-            if (clipPct > 1.5f && meanLuma >= 0.22f && meanLuma <= 0.85f) {
-                val t = ((clipPct - 1.5f) / 6.5f).coerceIn(0f, 1f)
-                sanitize(-(0.30f + 0.20f * t), -0.50f, 0.0f, 0f)
+            val upperHi = sanitize(histogram.upperHighlightLuma, 0f, 1f, 0f)
+            // Decouple from rigid meanLuma >= 0.22 gate when upper-zone sky/window highlights exceed 0.92
+            // (fixes shaded-canopy bypass while still never darkening night scenes for a single streetlight).
+            val hasUpperSky = (upperHi > 0.92f && clipPct > 1.5f)
+            val inDayIndoor = (meanLuma >= 0.22f && meanLuma <= 0.85f && clipPct > 1.0f)
+            if (inDayIndoor || hasUpperSky) {
+                val t = ((clipPct - 1.0f) / 6.5f).coerceIn(0f, 1f)
+                sanitize(-(0.28f + 0.22f * t), -0.50f, 0.0f, 0f)
             } else {
                 0f
             }
@@ -157,11 +193,13 @@ class AutoSceneController {
         } else {
             false
         }
+        val isSubjectMoving = AutoSceneFlags.ENABLE_SUBJECT_MOTION_VETO &&
+            computeSubjectMoving(nowMs) && (previewIso < 600)
         val isLowLight = (previewIso >= 600 || previewExpNs >= 25_000_000L)
-        val burstFrameDelta = if (AutoSceneFlags.ENABLE_GYRO_STABILITY && isSteady && isLowLight && !isManualNight) 2 else 0
-        // Snap auto-night shutter strictly to 10ms multiples (50 Hz safe).
+        val burstFrameDelta = if (AutoSceneFlags.ENABLE_GYRO_STABILITY && isSteady && isLowLight && !isSubjectMoving && !isManualNight) 2 else 0
+        // Snap auto-night shutter strictly to 10ms multiples (50 Hz safe); veto when subjects/pets move!
         val autoNightShutterMs = if (AutoSceneFlags.ENABLE_GYRO_STABILITY &&
-            isSteady && isLowLight && manualEvIndex == 0 && !isManualNight
+            isSteady && isLowLight && !isSubjectMoving && manualEvIndex == 0 && !isManualNight
         ) {
             if (isFront) 60 else 80
         } else {
@@ -204,11 +242,25 @@ class AutoSceneController {
             naturalBlend = naturalBlend,
             highlightEvBias = highlightEvBias,
             isSteady = isSteady,
+            isSubjectMoving = isSubjectMoving,
             burstFrameDelta = burstFrameDelta,
             autoNightShutterMs = autoNightShutterMs,
             dehazeBlackShift = dehazeBlackShift,
             telemetryAscii = telemetry,
         )
+    }
+
+    private fun computeSubjectMoving(nowMs: Long): Boolean {
+        val windowStart = nowMs - 450L
+        var maxMad = 0f
+        synchronized(previewMadHistory) {
+            for (s in previewMadHistory) {
+                if (s.timestampMs >= windowStart && s.magnitude > maxMad) {
+                    maxMad = s.magnitude
+                }
+            }
+        }
+        return maxMad > 0.045f
     }
 
     /**

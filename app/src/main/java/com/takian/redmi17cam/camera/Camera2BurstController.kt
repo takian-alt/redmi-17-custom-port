@@ -192,6 +192,10 @@ class Camera2BurstController(
         latestHistogramSample = sample
     }
 
+    fun updatePreviewMotionMad(mad01: Float) {
+        autoScene.recordPreviewMotion(System.currentTimeMillis(), mad01)
+    }
+
     fun openCamera(surfaceTexture: SurfaceTexture, isFront: Boolean) {
         startThread()
         val handler = backgroundHandler ?: return
@@ -914,8 +918,36 @@ class Camera2BurstController(
             }
         }
 
-        // Default center 40% AF region when no tap-to-focus is active (avoids close bottom-edge lock).
-        if (!tapFocusActive && profile.hasAutoFocus && profile.maxAfRegions > 0) {
+        // Face-weighted AF/AE metering: feed primary detected face rect into CONTROL_AE_REGIONS
+        // (and rear CONTROL_AF_REGIONS so AF locks onto eyes instead of background walls).
+        var appliedFaceAf = false
+        if (!tapFocusActive) {
+            val faces = latestPreviewResult?.get(CaptureResult.STATISTICS_FACES)
+            val bestFace = faces?.maxByOrNull { it.score }
+            val bounds = bestFace?.bounds
+            if (bounds != null && bounds.width() > 20 && bounds.height() > 20) {
+                val arr = profile.activeArray
+                val clamped = Rect(
+                    bounds.left.coerceIn(arr.left, arr.right - 1),
+                    bounds.top.coerceIn(arr.top, arr.bottom - 1),
+                    bounds.right.coerceIn(arr.left + 1, arr.right),
+                    bounds.bottom.coerceIn(arr.top + 1, arr.bottom),
+                )
+                if (clamped.width() > 16 && clamped.height() > 16) {
+                    val faceMeter = arrayOf(MeteringRectangle(clamped, MeteringRectangle.METERING_WEIGHT_MAX))
+                    if (profile.maxAeRegions > 0) {
+                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, faceMeter)
+                    }
+                    if (AutoSceneFlags.ENABLE_REAR_FACE_AF && profile.hasAutoFocus && profile.maxAfRegions > 0) {
+                        builder.set(CaptureRequest.CONTROL_AF_REGIONS, faceMeter)
+                        appliedFaceAf = true
+                    }
+                }
+            }
+        }
+
+        // Default center 40% AF region when no tap-to-focus or face AF is active (avoids close bottom-edge lock).
+        if (!tapFocusActive && !appliedFaceAf && profile.hasAutoFocus && profile.maxAfRegions > 0) {
             val arr = profile.activeArray
             val halfW = (arr.width() * 0.20f).roundToInt()
             val halfH = (arr.height() * 0.20f).roundToInt()
@@ -931,28 +963,6 @@ class Camera2BurstController(
                 CaptureRequest.CONTROL_AF_REGIONS,
                 arrayOf(MeteringRectangle(centerAf, MeteringRectangle.METERING_WEIGHT_MAX))
             )
-        }
-
-        // Face-protected AE metering: feed primary detected face rect into CONTROL_AE_REGIONS.
-        if (!tapFocusActive && profile.maxAeRegions > 0) {
-            val faces = latestPreviewResult?.get(CaptureResult.STATISTICS_FACES)
-            val bestFace = faces?.maxByOrNull { it.score }
-            val bounds = bestFace?.bounds
-            if (bounds != null && bounds.width() > 20 && bounds.height() > 20) {
-                val arr = profile.activeArray
-                val clamped = Rect(
-                    bounds.left.coerceIn(arr.left, arr.right - 1),
-                    bounds.top.coerceIn(arr.top, arr.bottom - 1),
-                    bounds.right.coerceIn(arr.left + 1, arr.right),
-                    bounds.bottom.coerceIn(arr.top + 1, arr.bottom),
-                )
-                if (clamped.width() > 16 && clamped.height() > 16) {
-                    builder.set(
-                        CaptureRequest.CONTROL_AE_REGIONS,
-                        arrayOf(MeteringRectangle(clamped, MeteringRectangle.METERING_WEIGHT_MAX))
-                    )
-                }
-            }
         }
 
         // Digital zoom on preview (API 30+ CONTROL_ZOOM_RATIO, fallback SCALER_CROP_REGION).
@@ -1039,9 +1049,10 @@ class Camera2BurstController(
             val expRange = profile.exposureRangeNs
             val isoRange = profile.isoRange
             val faceMotionCap = hasFace && prevExp > 20_000_000L && prevIso in 50..1600
+            val subjectMotionCap = activeAutoPlan.isSubjectMoving && prevExp > 20_000_000L && prevIso in 50..1600
             val unsteadyCap = motionSensor != null && !activeAutoPlan.isSteady && prevExp > 20_000_000L && prevIso in 50..1600
-            if ((faceMotionCap || unsteadyCap) && expRange != null && isoRange != null) {
-                val desiredExpNs = if (hasFace && prevIso <= 600) 10_000_000L else 20_000_000L
+            if ((faceMotionCap || subjectMotionCap || unsteadyCap) && expRange != null && isoRange != null) {
+                val desiredExpNs = if ((hasFace || activeAutoPlan.isSubjectMoving) && prevIso <= 600) 10_000_000L else 20_000_000L
                 val targetExp = desiredExpNs.coerceIn(expRange.lower, expRange.upper)
                 val targetIso = ((prevExp.toDouble() * prevIso.toDouble()) / targetExp.toDouble())
                     .roundToInt()
