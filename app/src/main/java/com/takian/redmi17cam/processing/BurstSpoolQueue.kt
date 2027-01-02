@@ -63,6 +63,7 @@ object BurstSpoolQueue {
     private const val SPOOL_ROOT_NAME = "burst_spool"
     private const val MIN_FREE_BYTES_FOR_SPOOL = 220L * 1024L * 1024L
     private const val MAX_QUEUED_JOBS = 2 // Strict bound for 4 GB RAM stability
+    private const val ORPHAN_STALE_MS = 24L * 60L * 60L * 1000L // 24h retention for unprocessed spools
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Redmi17HdrWorker").apply { priority = Thread.NORM_PRIORITY - 1 }
@@ -83,8 +84,21 @@ object BurstSpoolQueue {
     fun cleanupOrphans(context: Context) {
         val root = File(context.cacheDir, SPOOL_ROOT_NAME)
         if (!root.exists()) return
+        val now = System.currentTimeMillis()
         root.listFiles()?.forEach { child ->
-            runCatching { child.deleteRecursively() }
+            if (!child.isDirectory) {
+                runCatching { child.delete() }
+                return@forEach
+            }
+            val refFrame = File(child, "frame_00.raw")
+            val hasValidRef = refFrame.exists() && refFrame.length() > 0L
+            val ageMs = now - child.lastModified()
+            if (!hasValidRef || ageMs > ORPHAN_STALE_MS) {
+                Log.i(TAG, "Cleaning stale/partial spool ${child.name} (hasRef=$hasValidRef, ageMin=${ageMs / 60_000L})")
+                runCatching { child.deleteRecursively() }
+            } else {
+                Log.i(TAG, "Preserving recent unprocessed spool ${child.name} (ageMin=${ageMs / 60_000L})")
+            }
         }
     }
 
