@@ -31,6 +31,8 @@ data class SpooledFrame(
     val byteSize: Int,
     val timestampNs: Long = 0L,
     val captureResult: TotalCaptureResult? = null,
+    val iso: Int = 0,
+    val exposureTimeNs: Long = 0L,
 )
 
 data class SpooledBurstJob(
@@ -199,6 +201,10 @@ object BurstSpoolQueue {
                 p["f_${idx}_pixelStride"] = f.pixelStride.toString()
                 p["f_${idx}_byteSize"] = f.byteSize.toString()
                 p["f_${idx}_ts"] = f.timestampNs.toString()
+                val fIso = f.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: f.iso
+                val fExpNs = f.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: f.exposureTimeNs
+                p["f_${idx}_iso"] = fIso.toString()
+                p["f_${idx}_expNs"] = fExpNs.toString()
             }
             val metaFile = File(job.dir, JOB_META_FILE)
             FileOutputStream(metaFile).use { p.store(it, "Redmi17Cam spool metadata") }
@@ -229,6 +235,8 @@ object BurstSpoolQueue {
                     byteSize = expected,
                     timestampNs = p.getProperty("f_${i}_ts")?.toLongOrNull() ?: 0L,
                     captureResult = null,
+                    iso = p.getProperty("f_${i}_iso")?.toIntOrNull() ?: 0,
+                    exposureTimeNs = p.getProperty("f_${i}_expNs")?.toLongOrNull() ?: 0L,
                 )
             }
             fun floats(key: String): FloatArray? {
@@ -418,7 +426,15 @@ object BurstSpoolQueue {
             val secondBestIdx = job.frames.indices
                 .filter { it != refIdx }
                 .maxByOrNull { scores[it] } ?: -1
-            val refExpIso = (meta.exposureTimeNs.toDouble() * meta.iso.toDouble()).coerceAtLeast(1.0)
+            val refExpIso = run {
+                val rExp = fRef.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)
+                    ?: fRef.exposureTimeNs.takeIf { it > 0L }
+                    ?: meta.exposureTimeNs
+                val rIso = fRef.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)
+                    ?: fRef.iso.takeIf { it > 0 }
+                    ?: meta.iso
+                (rExp.toDouble() * rIso.toDouble()).coerceAtLeast(1.0)
+            }
             for (i in job.frames.indices) {
                 if (i == refIdx) continue
                 if (bestSharp > 0f && scores[i] < minSharpAccept && i != secondBestIdx) {
@@ -428,8 +444,10 @@ object BurstSpoolQueue {
                 val fi = job.frames[i]
                 if (!readFileIntoBuffer(fi.file, bufA, fi.byteSize)) continue
                 bufA.rewind()
-                val frameExpNs = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                val frameIso = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                val frameExpNs = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)
+                    ?: fi.exposureTimeNs
+                val frameIso = fi.captureResult?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)
+                    ?: fi.iso
                 val expMulOverride = if (frameExpNs > 0L && frameIso > 0) {
                     (refExpIso / (frameExpNs.toDouble() * frameIso.toDouble())).toFloat().coerceIn(0.5f, 6.5f)
                 } else {

@@ -919,7 +919,13 @@ class Camera2BurstController(
         // Backfill per-frame TotalCaptureResult by exact SENSOR_TIMESTAMP so lucky-frame metadata matches!
         val frames = activeBurstFrames.map { f ->
             val matched = burstResultsByTimestamp[f.timestampNs] ?: f.captureResult
-            if (matched !== f.captureResult) f.copy(captureResult = matched) else f
+            val fIso = matched?.get(CaptureResult.SENSOR_SENSITIVITY) ?: f.iso
+            val fExpNs = matched?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: f.exposureTimeNs
+            if (matched !== f.captureResult || fIso != f.iso || fExpNs != f.exposureTimeNs) {
+                f.copy(captureResult = matched, iso = fIso, exposureTimeNs = fExpNs)
+            } else {
+                f
+            }
         }
         val chosenResult = frames.firstOrNull { it.captureResult != null }?.captureResult
             ?: bestBurstResult
