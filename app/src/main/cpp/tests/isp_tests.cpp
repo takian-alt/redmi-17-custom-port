@@ -1800,6 +1800,38 @@ void testWristRoll4DofAlignment() {
     CHECK(merged.size() == static_cast<size_t>(w) * h, "4dof merged size mismatch");
 }
 
+void testAgxGreyPreservation() {
+    std::printf("Running testAgxGreyPreservation...\n");
+    constexpr int w = 128, h = 128;
+    FrameMetadata meta;
+    meta.width = w; meta.height = h;
+    meta.cfa = CfaPattern::RGGB;
+    meta.blackLevel[0] = meta.blackLevel[1] = meta.blackLevel[2] = meta.blackLevel[3] = 64.f;
+    meta.whiteLevel = 1023.f;
+    meta.wbGains[0] = meta.wbGains[1] = meta.wbGains[2] = meta.wbGains[3] = 1.0f;
+    meta.ccm[0] = 1.f; meta.ccm[1] = 0.f; meta.ccm[2] = 0.f;
+    meta.ccm[3] = 0.f; meta.ccm[4] = 1.f; meta.ccm[5] = 0.f;
+    meta.ccm[6] = 0.f; meta.ccm[7] = 0.f; meta.ccm[8] = 1.f;
+    meta.highlightGuard = false; // Isolate AgX matrix behavior directly!
+
+    // Test grey values spanning shoulder into bright highlights (0.78 -> 0.96 linear).
+    int worstChroma = 0;
+    for (float lin : {0.78f, 0.85f, 0.92f, 0.96f}) {
+        const uint16_t val = static_cast<uint16_t>(std::clamp(std::lround(64.f + lin * 959.f), 0L, 1023L));
+        std::vector<uint16_t> bayer(static_cast<size_t>(w) * h, val);
+        std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+        BurstStats st;
+        CHECK(runFinishIsp(bayer.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                           rgb.data(), nullptr, 0, 0, st), "agx grey finish failed");
+        const size_t i = (static_cast<size_t>(h / 2) * w + (w / 2)) * 3;
+        const int rg = std::abs(static_cast<int>(rgb[i + 0]) - static_cast<int>(rgb[i + 1]));
+        const int bg = std::abs(static_cast<int>(rgb[i + 2]) - static_cast<int>(rgb[i + 1]));
+        worstChroma = std::max(worstChroma, std::max(rg, bg));
+    }
+    std::printf("  AgX grey-in -> grey-out worst |C-G|=%d LSB\n", worstChroma);
+    CHECK(worstChroma <= 2, "transposed or biased AgX matrix tinted neutral highlights!");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1845,6 +1877,7 @@ int main(int argc, char** argv) {
     testPurpleFringeHighlightGuard();
     testSceneLutPresetsAndBlend();
     testWristRoll4DofAlignment();
+    testAgxGreyPreservation();
     if (runBench) {
         bench4kMemory();
     }

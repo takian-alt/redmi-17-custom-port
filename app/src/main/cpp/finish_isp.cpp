@@ -1057,14 +1057,14 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         // AgX-style linear inset -> monotonic highlight shoulder -> outset matrix
                         // smoothly rolls bright curtains/bulbs/skies toward warm cream/white without hue skew!
                         static constexpr float kAgxInset[9] = {
-                            0.84247906f, 0.04232824f, 0.04237565f,
-                            0.07843360f, 0.87846864f, 0.07843360f,
-                            0.07922375f, 0.07916613f, 0.87914297f
+                            0.84247906f, 0.07843360f, 0.07922375f,
+                            0.04232824f, 0.87846864f, 0.07916613f,
+                            0.04237565f, 0.07843360f, 0.87914297f
                         };
                         static constexpr float kAgxOutset[9] = {
-                            1.19687900f, -0.05289685f, -0.05297163f,
-                            -0.09802088f, 1.15190313f, -0.09804345f,
-                            -0.09902974f, -0.09896118f, 1.15107368f
+                            1.19687900f, -0.09802088f, -0.09902974f,
+                            -0.05289685f, 1.15190313f, -0.09896118f,
+                            -0.05297163f, -0.09804345f, 1.15107368f
                         };
                         const float inR = std::max(0.f, kAgxInset[0] * rHdr + kAgxInset[1] * gHdr + kAgxInset[2] * bHdr);
                         const float inG = std::max(0.f, kAgxInset[3] * rHdr + kAgxInset[4] * gHdr + kAgxInset[5] * bHdr);
