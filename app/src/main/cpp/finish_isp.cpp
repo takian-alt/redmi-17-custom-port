@@ -1054,11 +1054,35 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float maxCh = std::max({rHdr, gHdr, bHdr});
                     float rSdr = rHdr, gSdr = gHdr, bSdr = bHdr;
                     if (maxCh > params.highlightKnee) {
+                        // AgX-style linear inset -> monotonic highlight shoulder -> outset matrix
+                        // smoothly rolls bright curtains/bulbs/skies toward warm cream/white without hue skew!
+                        static constexpr float kAgxInset[9] = {
+                            0.84247906f, 0.04232824f, 0.04237565f,
+                            0.07843360f, 0.87846864f, 0.07843360f,
+                            0.07922375f, 0.07916613f, 0.87914297f
+                        };
+                        static constexpr float kAgxOutset[9] = {
+                            1.19687900f, -0.05289685f, -0.05297163f,
+                            -0.09802088f, 1.15190313f, -0.09804345f,
+                            -0.09902974f, -0.09896118f, 1.15107368f
+                        };
+                        const float inR = std::max(0.f, kAgxInset[0] * rHdr + kAgxInset[1] * gHdr + kAgxInset[2] * bHdr);
+                        const float inG = std::max(0.f, kAgxInset[3] * rHdr + kAgxInset[4] * gHdr + kAgxInset[5] * bHdr);
+                        const float inB = std::max(0.f, kAgxInset[6] * rHdr + kAgxInset[7] * gHdr + kAgxInset[8] * bHdr);
+                        const float agxR = applyHighlightShoulder(inR, params.highlightKnee);
+                        const float agxG = applyHighlightShoulder(inG, params.highlightKnee);
+                        const float agxB = applyHighlightShoulder(inB, params.highlightKnee);
+                        const float outR = clamp01(kAgxOutset[0] * agxR + kAgxOutset[1] * agxG + kAgxOutset[2] * agxB);
+                        const float outG = clamp01(kAgxOutset[3] * agxR + kAgxOutset[4] * agxG + kAgxOutset[5] * agxB);
+                        const float outB = clamp01(kAgxOutset[6] * agxR + kAgxOutset[7] * agxG + kAgxOutset[8] * agxB);
+
                         const float rolled = applyHighlightShoulder(maxCh, params.highlightKnee);
                         const float sc = rolled / maxCh;
-                        rSdr *= sc;
-                        gSdr *= sc;
-                        bSdr *= sc;
+                        const float agxBlend = smoothstep(params.highlightKnee, params.highlightKnee + 0.55f, maxCh);
+                        rSdr = (rHdr * sc) + (outR - (rHdr * sc)) * (agxBlend * 0.65f);
+                        gSdr = (gHdr * sc) + (outG - (gHdr * sc)) * (agxBlend * 0.65f);
+                        bSdr = (bHdr * sc) + (outB - (bHdr * sc)) * (agxBlend * 0.65f);
+
                         // Strictly continuous, smoothstep post-WB/CCM highlight neutralizer (uses demosaiced
                         // smooth luminance — NO single-site Bayer reads and NO discontinuous if/else jumps!).
                         // Prevents both jagged gray/white posterized contours AND white-cap purple/magenta clipping.
