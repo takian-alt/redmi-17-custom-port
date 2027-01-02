@@ -648,11 +648,12 @@ class Camera2BurstController(
             val requests = ArrayList<CaptureRequest>(numFrames)
             val prevExpHdr = latestPreviewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val prevIsoHdr = latestPreviewResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val flashRequested = profile.hasFlash && currentFlashMode != FlashMode.OFF
             val wantUnderexpBracket = (mode == CaptureMode.HDR_PLUS && !profile.isFront &&
-                numFrames >= 5 && currentEvIndex == 0 && prevExpHdr > 0L && prevIsoHdr > 0 &&
-                profile.exposureRangeNs != null)
-            val wantNightShortBracket = (mode == CaptureMode.NIGHT && numFrames >= 5 &&
+                !flashRequested && currentEvIndex == 0 && numFrames >= 5 &&
                 prevExpHdr > 0L && prevIsoHdr > 0 && profile.exposureRangeNs != null)
+            val wantNightShortBracket = (mode == CaptureMode.NIGHT && !flashRequested &&
+                numFrames >= 5 && prevExpHdr > 0L && prevIsoHdr > 0 && profile.exposureRangeNs != null)
             for (i in 0 until numFrames) {
                 val isBracketFrame = wantUnderexpBracket && (i == numFrames - 1)
                 val isNightShortFrame = wantNightShortBracket && (i >= numFrames - 2)
@@ -980,7 +981,9 @@ class Camera2BurstController(
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
         }
 
-        // Flash mode (back camera only).
+        // Flash mode (back camera only). When flash is AUTO/ON, skip manual CONTROL_AE_MODE_OFF
+        // overrides below so Camera2 HAL can actually fire the flash and meter properly.
+        val flashRequested = profile.hasFlash && currentFlashMode != FlashMode.OFF
         val aeMode = if (profile.hasFlash) {
             when (currentFlashMode) {
                 FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
@@ -993,7 +996,7 @@ class Camera2BurstController(
 
         // Night mode: highlight-aware boost (1.2x-1.6x on lit urban streets; 2.5x-3.5x on pitch-dark scenes),
         // snapped strictly to clean 10ms multiples (max 100ms) for 50 Hz LED/streetlamp anti-banding.
-        if (isBurst && targetMode == CaptureMode.NIGHT) {
+        if (isBurst && targetMode == CaptureMode.NIGHT && !flashRequested) {
             val prevResult = latestPreviewResult
             val expRange = profile.exposureRangeNs
             val isoRange = profile.isoRange
@@ -1023,7 +1026,7 @@ class Camera2BurstController(
         }
 
         // Auto-Night steady-hand 50 Hz-safe shutter (60ms front / 80ms rear) routed through HAL clamp check.
-        if (isBurst && targetMode == CaptureMode.HDR_PLUS && currentEvIndex == 0 &&
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && currentEvIndex == 0 && !flashRequested &&
             activeAutoPlan.autoNightShutterMs > 0 && !(profile.isFront && frontManualHalClamped)
         ) {
             val prevResult = latestPreviewResult
@@ -1053,7 +1056,9 @@ class Camera2BurstController(
         // rooms, leaving faces ~1 EV darker than Stock. Smoothly lerp boost (1.0x -> 2.25x across ISO 350..900)
         // and snap manual shutter to 10ms multiples (max 60ms) for 50 Hz anti-banding (zero LED flicker stripes).
         // If MediaTek HAL previously clamped manual exposure, skip to AE_ON + max EV compensation fallback below.
-        if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0 && !frontManualHalClamped) {
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && profile.isFront && currentEvIndex == 0 &&
+            !flashRequested && !frontManualHalClamped
+        ) {
             val prevResult = latestPreviewResult
             val expRange = profile.exposureRangeNs
             val isoRange = profile.isoRange
@@ -1095,7 +1100,7 @@ class Camera2BurstController(
 
         // Rear camera motion-aware shutter priority: when a face is detected in normal/indoor light,
         // cap shutter <= 1/60s (16.7ms) and raise ISO proportionally to eliminate talking/hand-motion blur.
-        if (isBurst && targetMode == CaptureMode.HDR_PLUS && !profile.isFront && currentEvIndex == 0) {
+        if (isBurst && targetMode == CaptureMode.HDR_PLUS && !profile.isFront && currentEvIndex == 0 && !flashRequested) {
             val prevResult = latestPreviewResult
             val faces = prevResult?.get(CaptureResult.STATISTICS_FACES)
             val hasFace = faces != null && faces.isNotEmpty()
