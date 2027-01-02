@@ -124,6 +124,11 @@ class Camera2BurstController(
     private var activeTapMetering: Array<MeteringRectangle>? = null
     private var tapFocusResetRunnable: Runnable? = null
     private var pendingAfRunnable: Runnable? = null
+    // Flash AE precapture state machine (avoids accepting stale pre-trigger CONVERGED state!).
+    private var flashPrecaptureActive: Boolean = false
+    private var flashPrecaptureSawState: Boolean = false
+    private var flashPrecaptureStartMs: Long = 0L
+    private var flashPrecaptureDoneAction: (() -> Unit)? = null
 
     // MediaTek HAL clamping verification: detect if front manual shutter/ISO gets silently clamped.
     private var lastRequestedManualExpNs: Long = 0L
@@ -421,6 +426,9 @@ class Camera2BurstController(
                         result: TotalCaptureResult,
                     ) {
                         latestPreviewResult = result
+                        if (flashPrecaptureActive) {
+                            onFlashPrecaptureResultLocked(result)
+                        }
                     }
                 },
                 handler
@@ -512,31 +520,57 @@ class Camera2BurstController(
                     val sess = captureSession
                     val pSurf = previewSurface
                     if (cam != null && sess != null && pSurf != null) {
+                        flashPrecaptureActive = true
+                        flashPrecaptureSawState = false
+                        flashPrecaptureStartMs = System.currentTimeMillis()
+                        flashPrecaptureDoneAction = startBurstNow
+
                         runCatching {
                             val preBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                 addTarget(pSurf)
                                 applyBaseControls(this, profile, isBurst = false, targetMode = mode)
                                 set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
                             }
-                            sess.capture(preBuilder.build(), null, handler)
+                            sess.capture(
+                                preBuilder.build(),
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        session: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult,
+                                    ) {
+                                        latestPreviewResult = result
+                                        if (flashPrecaptureActive) {
+                                            val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                                            if (aeState == CameraMetadata.CONTROL_AE_STATE_PRECAPTURE) {
+                                                flashPrecaptureSawState = true
+                                            }
+                                            onFlashPrecaptureResultLocked(result)
+                                        }
+                                    }
+
+                                    override fun onCaptureFailed(
+                                        session: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        failure: CaptureFailure,
+                                    ) {
+                                        finishFlashPrecaptureLocked()
+                                    }
+                                },
+                                handler,
+                            )
+                        }.onFailure {
+                            finishFlashPrecaptureLocked()
                         }
-                        val preDeadline = System.currentTimeMillis() + FLASH_PRECAPTURE_TIMEOUT_MS
-                        val prePoll = object : Runnable {
-                            override fun run() {
-                                if (!burstOrAfPending.get()) {
-                                    pendingAfRunnable = null
-                                    return
-                                }
-                                if (isAePrecaptureSettled(latestPreviewResult) || System.currentTimeMillis() >= preDeadline) {
-                                    pendingAfRunnable = null
-                                    startBurstNow()
-                                } else {
-                                    handler.postDelayed(this, 35L)
-                                }
+
+                        val timeoutTask = Runnable {
+                            if (flashPrecaptureActive) {
+                                Log.w(TAG, "Flash AE precapture timed out (sawPrecapture=$flashPrecaptureSawState); proceeding")
+                                finishFlashPrecaptureLocked()
                             }
                         }
-                        pendingAfRunnable = prePoll
-                        handler.postDelayed(prePoll, 35L)
+                        pendingAfRunnable = timeoutTask
+                        handler.postDelayed(timeoutTask, FLASH_PRECAPTURE_TIMEOUT_MS)
                     } else {
                         startBurstNow()
                     }
@@ -593,11 +627,37 @@ class Camera2BurstController(
         return targetExp to targetIso
     }
 
-    private fun isAePrecaptureSettled(result: TotalCaptureResult?): Boolean {
-        val state = result?.get(CaptureResult.CONTROL_AE_STATE) ?: return true
-        return state == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
-            state == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED ||
-            state == CameraMetadata.CONTROL_AE_STATE_LOCKED
+    private fun onFlashPrecaptureResultLocked(result: TotalCaptureResult) {
+        if (!flashPrecaptureActive || !burstOrAfPending.get()) return
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE) ?: return
+        if (aeState == CameraMetadata.CONTROL_AE_STATE_PRECAPTURE) {
+            flashPrecaptureSawState = true
+            return
+        }
+        val elapsedMs = System.currentTimeMillis() - flashPrecaptureStartMs
+        // Require seeing PRECAPTURE first (or waiting 250ms grace for HALs that skip reporting PRECAPTURE),
+        // so stale pre-trigger CONVERGED never starts the flash capture prematurely!
+        val readyAfterPrecapture = flashPrecaptureSawState &&
+            (aeState == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                aeState == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                aeState == CameraMetadata.CONTROL_AE_STATE_LOCKED)
+        val readyAfterGrace = !flashPrecaptureSawState && elapsedMs >= FLASH_PRECAPTURE_GRACE_MS &&
+            (aeState == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                aeState == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED)
+        if (readyAfterPrecapture || readyAfterGrace) {
+            finishFlashPrecaptureLocked()
+        }
+    }
+
+    private fun finishFlashPrecaptureLocked() {
+        if (!flashPrecaptureActive) return
+        flashPrecaptureActive = false
+        flashPrecaptureSawState = false
+        pendingAfRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        pendingAfRunnable = null
+        val action = flashPrecaptureDoneAction
+        flashPrecaptureDoneAction = null
+        action?.invoke()
     }
 
     private fun isAfSettled(result: TotalCaptureResult?): Boolean {
@@ -1243,6 +1303,9 @@ class Camera2BurstController(
         cancelWatchdog()
         pendingAfRunnable?.let { backgroundHandler?.removeCallbacks(it) }
         pendingAfRunnable = null
+        flashPrecaptureActive = false
+        flashPrecaptureSawState = false
+        flashPrecaptureDoneAction = null
         burstResultsByTimestamp.clear()
         bestBurstResult = null
         val dir = activeBurstDir
@@ -1338,7 +1401,8 @@ class Camera2BurstController(
         private const val TAG = "Redmi17Cam"
         private const val BURST_WATCHDOG_MS = 2500L
         private const val AF_SETTLE_TIMEOUT_MS = 350L
-        private const val FLASH_PRECAPTURE_TIMEOUT_MS = 750L
+        private const val FLASH_PRECAPTURE_GRACE_MS = 250L
+        private const val FLASH_PRECAPTURE_TIMEOUT_MS = 950L
         private const val TAP_FOCUS_RESET_MS = 4500L
     }
 }
