@@ -975,7 +975,12 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                         // Prevents both jagged gray/white posterized contours AND white-cap purple/magenta clipping.
                         const float hiLuma = 0.2126f * rSdr + 0.7152f * gSdr + 0.0722f * bSdr;
                         const float maxCam = std::max({rCam, gCam, bCam});
-                        const float desatRaw = smoothstep(0.82f, 1.05f, maxCam);
+                        // Suppress raw desat when ONLY Red is elevated on warm side-lit skin (closes the
+                        // chalky-grey cheek loophole WITHOUT letting blue/white magenta clipping return!).
+                        const float desatRawBase = smoothstep(0.84f, 1.02f, maxCam);
+                        const float isWarmRedOnly = smoothstep(0.06f, 0.18f, rCam - gCam) *
+                                                    (1.f - smoothstep(0.76f, 0.90f, bCam));
+                        const float desatRaw = desatRawBase * (1.f - isWarmRedOnly);
                         const float desatHdr = smoothstep(params.highlightKnee, params.highlightKnee + 0.36f, maxCh);
                         const float lumaGate = smoothstep(0.75f, 0.96f, hiLuma);
                         const float desat = std::max(desatRaw, desatHdr * lumaGate) * 0.95f;

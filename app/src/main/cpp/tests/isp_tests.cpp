@@ -1587,6 +1587,25 @@ void testNoGreyMidLumaSkinDesat() {
     const int rb = static_cast<int>(rgb[i + 0]) - static_cast<int>(rgb[i + 2]);
     std::printf("  Side-lit skin RGB=(%u,%u,%u) R-B=%d\n", rgb[i], rgb[i + 1], rgb[i + 2], rb);
     CHECK(rb >= 45, "bright side-lit skin was desaturated into chalky grey!");
+
+    // Also test extreme side-lit skin where rCam > 0.90 while bCam stays low (closes desatRaw loophole!).
+    std::vector<uint16_t> bayerHotR(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int c = bayerColorIndex(meta.cfa, x, y);
+            const float wbInv = (c == 0) ? (1.f / 1.40f) : ((c == 3) ? (1.f / 1.65f) : 1.f);
+            const float lin = (c == 0) ? 0.94f : ((c == 3) ? 0.34f : 0.50f);
+            bayerHotR[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(
+                std::clamp(std::lround(64.f + lin * wbInv * 959.f), 0L, 1023L));
+        }
+    }
+    std::vector<uint8_t> rgbHotR(static_cast<size_t>(w) * h * 3);
+    CHECK(runFinishIsp(bayerHotR.data(), meta, ColorProfile::SIGNATURE, CaptureMode::HDR_PLUS,
+                       rgbHotR.data(), nullptr, 0, 0, st), "hot-R side-lit skin finish failed");
+    const int rbHot = static_cast<int>(rgbHotR[i + 0]) - static_cast<int>(rgbHotR[i + 2]);
+    std::printf("  Hot-R side-lit skin (rCam=0.94) RGB=(%u,%u,%u) R-B=%d\n",
+                rgbHotR[i], rgbHotR[i + 1], rgbHotR[i + 2], rbHot);
+    CHECK(rbHot >= 40, "hot-R side-lit skin (rCam=0.94) was desaturated into chalky grey!");
 }
 
 void testShortBracketFloatHdrRecovery() {
