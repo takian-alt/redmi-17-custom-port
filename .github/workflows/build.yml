@@ -33,6 +33,17 @@ jobs:
           yes | "$SDKMGR" --licenses > /dev/null || true
           "$SDKMGR" "platforms;android-37.1" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.3.13750724"
 
+      - name: Run C++ ISP Unit Tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter \
+            -Iapp/src/main/cpp -pthread \
+            app/src/main/cpp/streaming_align_merge.cpp \
+            app/src/main/cpp/finish_isp.cpp \
+            app/src/main/cpp/vulkan_finish.cpp \
+            app/src/main/cpp/tests/isp_tests.cpp \
+            -o /tmp/redmi17_isp_tests
+          /tmp/redmi17_isp_tests
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
