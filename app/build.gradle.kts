@@ -16,8 +16,8 @@ android {
         applicationId = "com.takian.redmi17cam"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 16
-        versionName = "0.7.7"
+        versionCode = 17
+        versionName = "0.7.8"
 
         ndk {
             // Redmi 17 (MT6769K / Helio G91-Ultra) is 64-bit arm64-v8a.
