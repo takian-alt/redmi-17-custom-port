@@ -34,7 +34,8 @@ public:
                       float chromaSigma,
                       float lumaStrength,
                       float atrousLumaScale = 0.95f,
-                      float shadowChromaSigma = 0.f);
+                      float shadowChromaSigma = 0.f,
+                      float chromaEdgeWeight = 3.0f);
 
     // Frees transient ping-pong buffers between captures while keeping the VkDevice warm.
     void releaseTransientBuffers();

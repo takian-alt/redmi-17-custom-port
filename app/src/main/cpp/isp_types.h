@@ -140,6 +140,7 @@ struct ProfileParams {
     float sharpenHaloClamp;   // Max per-pixel sharpen delta in [0, 1]
     int chromaDenoisePasses;  // Multi-scale YUV chroma passes (stronger Cb/Cr cleanup, light Y!)
     float chromaDenoiseSigma; // Range sigma in perceptual sRGB YUV space
+    float chromaEdgeWeight = 3.0f; // Chroma-diff penalty in Stage 2 NR (ramps 3.0 -> 0.55 above effIso 500)
     float shadowChromaSigma;  // Extra wide-radius shadow-only Cb/Cr bilateral sigma (front selfie darks / high effISO)
     bool chromaMedianPrepass; // 3x3 U/V median pre-pass when effectiveIso > 1000 (kills impulse chroma spikes)
     float lumaDenoiseStrength;// Light edge-aware 5x5 luma denoise scale (preserves texture!)
@@ -336,6 +337,8 @@ inline ProfileParams getProfileParams(ColorProfile profile,
     // fallbacks and high-ISO HDR+ shots (e.g. ISO 1657 1/8 or ISO 3212) stay chroma-clean while leaving
     // low-ISO merged RearSignatureConfig/FrontSignatureConfig baselines bit-for-bit untouched.
     const float effIso = static_cast<float>(std::max(50, iso)) / std::sqrt(std::max(1.0f, effMergedFrames));
+    const float chromaEdgeT = std::clamp((effIso - 500.f) / 500.f, 0.f, 1.f);
+    p.chromaEdgeWeight = 3.0f - 2.45f * chromaEdgeT; // 3.0 at effIso <= 500 -> 0.55 at effIso >= 1000
     if (!isFront && mode == CaptureMode::HDR_PLUS && effIso > 500.f) {
         const float hiT = std::clamp((effIso - 500.f) / 1100.f, 0.f, 2.0f);
         p.chromaDenoisePasses = std::max(p.chromaDenoisePasses, 3);

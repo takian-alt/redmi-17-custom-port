@@ -1193,7 +1193,8 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     params.chromaDenoiseSigma,
                     params.lumaDenoiseStrength,
                     params.atrousLumaScale,
-                    params.shadowChromaSigma);
+                    params.shadowChromaSigma,
+                    params.chromaEdgeWeight);
                 if (gpuDone) {
                     anyVulkanUsed.store(true, std::memory_order_relaxed);
                 }
@@ -1255,9 +1256,9 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                                     const float dC2 = dU * dU + dV * dV;
 
                                     // Luma-guided chroma NR: keep sharp luma edge protection (dY2 * 2.5f) while
-                                    // relaxing chroma-diff penalty (dC2 * 3.0f -> 0.65f) so high-ISO chroma spikes
-                                    // never self-lock the bilateral kernel.
-                                    const float wC = fastExpNeg((dY2 * 2.5f + dC2 * 0.65f) * invChromaSigma2);
+                                    // ramping chroma-diff penalty smoothly (3.0 at effIso<=500 -> 0.55 at effIso>=1000)
+                                    // so daylight color edges stay crisp and high-ISO chroma spikes never self-lock.
+                                    const float wC = fastExpNeg((dY2 * 2.5f + dC2 * params.chromaEdgeWeight) * invChromaSigma2);
                                     wCSum += wC;
                                     uSum += rowN[nx * 3 + 1] * wC;
                                     vSum += rowN[nx * 3 + 2] * wC;

@@ -23,6 +23,7 @@ layout(push_constant) uniform Params {
     float lumaStrength;
     int doLuma;
     float shadowInvC2; // 0.0 = Stage 2 À-Trous; >0.0 = Stage 2b shadow-only Cb/Cr cleanup
+    float chromaEdgeWeight; // 3.0 at effIso <= 500 -> 0.55 at effIso >= 1000
 } pc;
 
 void main() {
@@ -101,8 +102,8 @@ void main() {
             mediump float dV = n.z - cv;
             mediump float dC2 = dU * dU + dV * dV;
 
-            // Luma-guided chroma NR (matches CPU Stage 2): sharp luma edge protection (2.5), relaxed chroma penalty (0.65).
-            mediump float wC = exp(-(dY * dY * 2.5 + dC2 * 0.65) * pc.invChromaSigma2);
+            // Luma-guided chroma NR (matches CPU Stage 2): sharp luma edge protection (2.5), effIso-ramped chroma penalty.
+            mediump float wC = exp(-(dY * dY * 2.5 + dC2 * pc.chromaEdgeWeight) * pc.invChromaSigma2);
             wCSum += wC;
             uSum += n.y * wC;
             vSum += n.z * wC;

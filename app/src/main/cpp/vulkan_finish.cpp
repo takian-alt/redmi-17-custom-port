@@ -9,7 +9,7 @@ struct VulkanYuvBackend::Impl {};
 VulkanYuvBackend::VulkanYuvBackend() : impl_(nullptr), ready_(false) {}
 VulkanYuvBackend::~VulkanYuvBackend() = default;
 
-bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float, float, float) {
+bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float, float, float, float) {
     return false;
 }
 
@@ -48,9 +48,10 @@ struct PushParams {
     float lumaStrength;
     int32_t doLuma;
     float shadowInvC2;
+    float chromaEdgeWeight;
 };
 
-static_assert(sizeof(PushParams) == 32, "PushParams must match GLSL push_constant layout");
+static_assert(sizeof(PushParams) == 36, "PushParams must match GLSL push_constant layout");
 
 } // namespace
 
@@ -528,7 +529,8 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
                                     float chromaSigma,
                                     float lumaStrength,
                                     float atrousLumaScale,
-                                    float shadowChromaSigma) {
+                                    float shadowChromaSigma,
+                                    float chromaEdgeWeight) {
     if (!ready_ || !impl_ || !yuvInOut || !sigmaYMap || w <= 0 || bufH <= 0 || chromaPasses <= 0) {
         return false;
     }
@@ -594,6 +596,7 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
         pc.doLuma = ((pass == 0 && lumaStrength > 0.01f) ||
                      (pass == 1 && lumaStrength * atrousLumaScale > 0.01f)) ? 1 : 0;
         pc.shadowInvC2 = 0.f;
+        pc.chromaEdgeWeight = chromaEdgeWeight;
 
         impl_->pfnCmdBindDescriptorSets(
             impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,
@@ -632,6 +635,7 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
             pc.lumaStrength = 0.f;
             pc.doLuma = 0;
             pc.shadowInvC2 = baseInvC2;
+            pc.chromaEdgeWeight = chromaEdgeWeight;
 
             impl_->pfnCmdBindDescriptorSets(
                 impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,

@@ -1253,7 +1253,15 @@ class Camera2BurstController(
             if ((faceMotionCap || subjectMotionCap || unsteadyCap) && expRange != null && isoRange != null) {
                 val desiredExpNs = if ((hasFace || activeAutoPlan.isSubjectMoving) && prevIso <= 600) 10_000_000L else 20_000_000L
                 val targetExp = desiredExpNs.coerceIn(expRange.lower, expRange.upper)
-                val targetIso = ((prevExp.toDouble() * prevIso.toDouble()) / targetExp.toDouble())
+                val baseBiasEv = computeHdrBaseBiasEv(
+                    isFront = profile.isFront,
+                    prevIso = prevIso,
+                    prevExpNs = prevExp,
+                    frontManualHalClamped = frontManualHalClamped,
+                )
+                val totalEv = (baseBiasEv + activeAutoPlan.highlightEvBias).coerceIn(-2.0f, 2.0f)
+                val evScale = Math.pow(2.0, totalEv.toDouble())
+                val targetIso = ((prevExp.toDouble() * prevIso.toDouble() * evScale) / targetExp.toDouble())
                     .roundToInt()
                     .coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
