@@ -104,11 +104,20 @@ object BurstSpoolQueue {
 
     fun enqueue(context: Context, job: SpooledBurstJob) {
         val appCtx = context.applicationContext
-        if (totalPending.get() >= MAX_QUEUED_JOBS) {
-            Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); dropping oldest overflow to protect 4GB RAM")
-            runCatching { job.dir.deleteRecursively() }
-            _state.update { it.copy(lastError = "Processing busy—please wait a moment.") }
-            return
+        var evictedOldest = false
+        while (totalPending.get() >= MAX_QUEUED_JOBS) {
+            val oldest = queue.poll()
+            if (oldest != null) {
+                Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS); evicting oldest queued burst ${oldest.id} to keep newest shot")
+                runCatching { oldest.dir.deleteRecursively() }
+                totalPending.decrementAndGet()
+                evictedOldest = true
+            } else {
+                Log.w(TAG, "Queue full ($MAX_QUEUED_JOBS) with no waiting jobs to evict; dropping incoming burst to protect 4GB RAM")
+                runCatching { job.dir.deleteRecursively() }
+                _state.update { it.copy(lastError = "Processing busy—please wait a moment.") }
+                return
+            }
         }
         queue.add(job)
         val count = totalPending.incrementAndGet()
@@ -116,7 +125,7 @@ object BurstSpoolQueue {
             it.copy(
                 pendingCount = count,
                 activeLabel = if (it.activeLabel.isEmpty()) job.colorProfile.label else it.activeLabel,
-                lastError = null,
+                lastError = if (evictedOldest) "Queue full — replaced oldest waiting shot." else null,
             )
         }
         ProcessingForegroundService.startOrUpdate(appCtx, count)
