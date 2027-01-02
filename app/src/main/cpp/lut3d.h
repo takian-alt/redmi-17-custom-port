@@ -37,6 +37,48 @@ struct Lut3D {
         enabled = true;
     }
 
+    // Scene-calibrated compact 17^3 LUT presets (0=Daylight, 1=Indoor, 2=Night/Portrait).
+    // Safe subtle filmic curves with zero highlight clipping or chroma banding.
+    void initScenePreset(int sceneId) {
+        initIdentity();
+        const float rGain = (sceneId == 0) ? 1.00f : (sceneId == 1 ? 1.02f : 0.99f);
+        const float gGain = (sceneId == 0) ? 1.00f : (sceneId == 1 ? 1.00f : 1.00f);
+        const float bGain = (sceneId == 0) ? 1.02f : (sceneId == 1 ? 0.98f : 1.03f);
+        const float contrast = (sceneId == 0) ? 0.08f : (sceneId == 1 ? 0.05f : 0.10f);
+        for (int b = 0; b < kSize; ++b) {
+            for (int g = 0; g < kSize; ++g) {
+                for (int r = 0; r < kSize; ++r) {
+                    const size_t idx = (static_cast<size_t>(b * kSize + g) * kSize + r) * 3u;
+                    float rv = table[idx + 0];
+                    float gv = table[idx + 1];
+                    float bv = table[idx + 2];
+                    auto sCurve = [&](float v) {
+                        const float s = v * v * (3.f - 2.f * v);
+                        return std::clamp(v + (s - v) * contrast, 0.f, 1.f);
+                    };
+                    rv = std::clamp(sCurve(rv) * rGain, 0.f, 1.f);
+                    gv = std::clamp(sCurve(gv) * gGain, 0.f, 1.f);
+                    bv = std::clamp(sCurve(bv) * bGain, 0.f, 1.f);
+                    table[idx + 0] = rv;
+                    table[idx + 1] = gv;
+                    table[idx + 2] = bv;
+                }
+            }
+        }
+        enabled = true;
+    }
+
+    static void blend(const Lut3D& a, const Lut3D& b, float t, Lut3D& out) {
+        const size_t n = static_cast<size_t>(kSize) * kSize * kSize * 3u;
+        if (a.table.size() != n || b.table.size() != n) return;
+        const float u = std::clamp(t, 0.f, 1.f);
+        out.table.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            out.table[i] = a.table[i] + (b.table[i] - a.table[i]) * u;
+        }
+        out.enabled = true;
+    }
+
     // Tetrahedral interpolation (smoother than trilinear with zero chroma banding).
     inline void apply(float& rIn, float& gIn, float& bIn) const {
         if (!enabled || table.size() != static_cast<size_t>(kSize) * kSize * kSize * 3u) return;

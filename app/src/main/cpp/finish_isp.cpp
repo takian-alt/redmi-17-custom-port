@@ -746,13 +746,33 @@ bool runFinishIsp(const uint16_t* mergedBayer,
             const int32_t padH = bufH + 2 * kDemosaicPad;
 
             // 1a. Prepare hot-pixel-suppressed, LSC-corrected, white-balanced Bayer strip.
+            //     Optional Phase E (H1): row-banding offset estimate on dark rows at ISO >= 1600.
+            float rowBandBias[2] = {0.f, 0.f};
             for (int32_t py = 0; py < padH; ++py) {
                 const int32_t gy = mirrorIdx(padY0 + py, h);
                 const bool inCountRegion = (padY0 + py >= stripY0 && padY0 + py < stripY1);
+                if (meta.enableRowBandingFix && meta.iso >= 1600) {
+                    double darkSum = 0.0;
+                    int64_t darkCnt = 0;
+                    for (int32_t x = 0; x < w; x += 8) {
+                        const float rn = normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange);
+                        if (rn < 0.08f) {
+                            darkSum += rn;
+                            ++darkCnt;
+                        }
+                    }
+                    const float meanDark = (darkCnt >= 16) ? static_cast<float>(darkSum / darkCnt) : 0.f;
+                    const int par = gy & 1;
+                    rowBandBias[par] = (rowBandBias[par] == 0.f) ? meanDark : (0.9f * rowBandBias[par] + 0.1f * meanDark);
+                    rowBandBias[1 - par] = (rowBandBias[1 - par] == 0.f) ? meanDark : rowBandBias[1 - par];
+                }
+                const float rowBandDelta = (meta.enableRowBandingFix && meta.iso >= 1600)
+                    ? std::clamp(0.5f * (rowBandBias[gy & 1] - rowBandBias[1 - (gy & 1)]), -0.015f, 0.015f)
+                    : 0.f;
                 float* dst = wbStrip.data() + static_cast<size_t>(py) * w;
                 for (int32_t x = 0; x < w; ++x) {
                     const int colorIdx = bayerColorIndex(meta.cfa, x, gy);
-                    float norm = normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange);
+                    float norm = std::max(0.f, normPixelLinear(mergedBayer, w, h, x, gy, meta, invRange) - rowBandDelta);
 
                     // 3x3 Bayer same-color hot-pixel outlier suppression (never clips real edges/stripes).
                     if (x >= 2 && x < w - 2 && gy >= 2 && gy < h - 2) {
