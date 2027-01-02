@@ -9,7 +9,7 @@ struct VulkanYuvBackend::Impl {};
 VulkanYuvBackend::VulkanYuvBackend() : impl_(nullptr), ready_(false) {}
 VulkanYuvBackend::~VulkanYuvBackend() = default;
 
-bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float, float) {
+bool VulkanYuvBackend::processStrip(float*, const float*, int32_t, int32_t, int32_t, float, float, float, float) {
     return false;
 }
 
@@ -47,9 +47,10 @@ struct PushParams {
     float invChromaSigma2;
     float lumaStrength;
     int32_t doLuma;
+    float shadowInvC2;
 };
 
-static_assert(sizeof(PushParams) == 28, "PushParams must match GLSL push_constant layout");
+static_assert(sizeof(PushParams) == 32, "PushParams must match GLSL push_constant layout");
 
 } // namespace
 
@@ -526,7 +527,8 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
                                     int32_t chromaPasses,
                                     float chromaSigma,
                                     float lumaStrength,
-                                    float atrousLumaScale) {
+                                    float atrousLumaScale,
+                                    float shadowChromaSigma) {
     if (!ready_ || !impl_ || !yuvInOut || !sigmaYMap || w <= 0 || bufH <= 0 || chromaPasses <= 0) {
         return false;
     }
@@ -560,11 +562,12 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
     const float invChromaSigma2 = 1.f / (2.f * std::max(1e-4f, chromaSigma) * std::max(1e-4f, chromaSigma));
 
     int finalBufIdx = 0;
+    int dispatchIdx = 0;
     for (int pass = 0; pass < chromaPasses; ++pass) {
-        const int setIdx = (pass & 1);
+        const int setIdx = (dispatchIdx & 1);
         finalBufIdx = 1 - setIdx;
 
-        if (pass > 0) {
+        if (dispatchIdx > 0) {
             VkMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -590,6 +593,7 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
         pc.lumaStrength = (pass == 0) ? lumaStrength : (lumaStrength * atrousLumaScale);
         pc.doLuma = ((pass == 0 && lumaStrength > 0.01f) ||
                      (pass == 1 && lumaStrength * atrousLumaScale > 0.01f)) ? 1 : 0;
+        pc.shadowInvC2 = 0.f;
 
         impl_->pfnCmdBindDescriptorSets(
             impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,
@@ -598,6 +602,46 @@ bool VulkanYuvBackend::processStrip(float* yuvInOut,
             impl_->cmdBuf, impl_->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
             0, sizeof(PushParams), &pc);
         impl_->pfnCmdDispatch(impl_->cmdBuf, gx, gy, 1);
+        ++dispatchIdx;
+    }
+
+    // Fused Stage 2b: aggressive shadow-only Cb/Cr cleanup inside the same GPU command buffer!
+    if (shadowChromaSigma > 0.001f) {
+        const float baseInvC2 = 1.f / (2.f * shadowChromaSigma * shadowChromaSigma);
+        for (int sPass = 0; sPass < 2; ++sPass) {
+            const int setIdx = (dispatchIdx & 1);
+            finalBufIdx = 1 - setIdx;
+
+            VkMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            impl_->pfnCmdPipelineBarrier(
+                impl_->cmdBuf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &barrier, 0, nullptr, 0, nullptr);
+
+            const int32_t step = (sPass == 0) ? 2 : 3;
+            PushParams pc{};
+            pc.width = w;
+            pc.height = bufH;
+            pc.radius = step * 2;
+            pc.stepSize = step;
+            pc.invChromaSigma2 = 0.f;
+            pc.lumaStrength = 0.f;
+            pc.doLuma = 0;
+            pc.shadowInvC2 = baseInvC2;
+
+            impl_->pfnCmdBindDescriptorSets(
+                impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,
+                0, 1, &impl_->descSets[setIdx], 0, nullptr);
+            impl_->pfnCmdPushConstants(
+                impl_->cmdBuf, impl_->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                0, sizeof(PushParams), &pc);
+            impl_->pfnCmdDispatch(impl_->cmdBuf, gx, gy, 1);
+            ++dispatchIdx;
+        }
     }
 
     if (impl_->pfnEndCommandBuffer(impl_->cmdBuf) != VK_SUCCESS) return false;

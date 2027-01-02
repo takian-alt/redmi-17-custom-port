@@ -1,7 +1,9 @@
 #version 450
 
-// Multi-scale (À-Trous) perceptual YUV chroma bilateral + noise-model-driven luma denoise.
-// Tuned for ARM Mali-G52 (Bifrost, Vulkan 1.3) in compact 64-row (+16 halo) strips.
+// Fused multi-scale (À-Trous) perceptual YUV chroma bilateral + noise-model-driven luma denoise
+// + Stage 2b aggressive shadow-only Cb/Cr bilateral cleanup (single command-buffer submission!).
+// Uses mediump precision for FP16 ALU speedup (2x throughput) on ARM Mali-G52 Bifrost while
+// keeping Vulkan 1.1 std430 vec4 buffer compatibility with zero extra extension requirements.
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InYuv {
@@ -20,6 +22,7 @@ layout(push_constant) uniform Params {
     float invChromaSigma2;
     float lumaStrength;
     int doLuma;
+    float shadowInvC2; // 0.0 = Stage 2 À-Trous; >0.0 = Stage 2b shadow-only Cb/Cr cleanup
 } pc;
 
 void main() {
@@ -34,25 +37,57 @@ void main() {
         return;
     }
 
-    float cy = center.x;
-    float cu = center.y;
-    float cv = center.z;
+    mediump float cy = center.x;
+    mediump float cu = center.y;
+    mediump float cv = center.z;
+
+    if (pc.shadowInvC2 > 0.0) {
+        // Fused Stage 2b: aggressive shadow-only Cb/Cr bilateral (Y untouched!).
+        mediump float shadowT = clamp((0.56 - cy) / 0.34, 0.0, 1.0);
+        mediump float shadowBoost = 1.0 + 3.2 * shadowT;
+        mediump float invC2 = pc.shadowInvC2 / (shadowBoost * shadowBoost);
+        mediump float ySigma = 0.105 + 0.085 * shadowT;
+        mediump float invY2 = 1.0 / (2.0 * ySigma * ySigma);
+
+        mediump float wSum = 1.0;
+        mediump float uSum = cu;
+        mediump float vSum = cv;
+        for (int dy = -pc.radius; dy <= pc.radius; dy += pc.stepSize) {
+            int rowOff = (y + dy) * pc.width;
+            for (int dx = -pc.radius; dx <= pc.radius; dx += pc.stepSize) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(x + dx, 0, pc.width - 1);
+                vec3 n = srcData[rowOff + nx].xyz;
+                mediump float dY = n.x - cy;
+                mediump float dU = n.y - cu;
+                mediump float dV = n.z - cv;
+                mediump float dC2 = dU * dU + dV * dV;
+                mediump float wC = exp(-(dY * dY * invY2 + dC2 * 0.45 * invC2));
+                wSum += wC;
+                uSum += n.y * wC;
+                vSum += n.z * wC;
+            }
+        }
+        dstData[idx] = vec4(cy, uSum / wSum, vSum / wSum, center.w);
+        return;
+    }
+
     // Keep 100% À-Trous strength in dark shadows (cy <= 0.22), gently taper to 55% in clean midtones (cy >= 0.45).
-    float lumaTaper = (pc.stepSize >= 2)
+    mediump float lumaTaper = (pc.stepSize >= 2)
         ? mix(1.0, 0.55, clamp((cy - 0.22) / 0.23, 0.0, 1.0))
         : 1.0;
-    float sigY = max(0.004, center.w * pc.lumaStrength * lumaTaper);
-    float invLuma2 = 0.5 / (sigY * sigY);
+    mediump float sigY = max(0.004, center.w * pc.lumaStrength * lumaTaper);
+    mediump float invLuma2 = 0.5 / (sigY * sigY);
 
-    float wCSum = 1.0;
-    float uSum = cu;
-    float vSum = cv;
+    mediump float wCSum = 1.0;
+    mediump float uSum = cu;
+    mediump float vSum = cv;
 
-    float wYSum = 1.0;
-    float ySum = cy;
+    mediump float wYSum = 1.0;
+    mediump float ySum = cy;
 
     // Normalize spatial falloff by stepSize^2 so sparse À-Trous passes stay isotropic.
-    float spatialCoeff = 0.14 / max(1.0, float(pc.stepSize * pc.stepSize));
+    mediump float spatialCoeff = 0.14 / max(1.0, float(pc.stepSize * pc.stepSize));
 
     for (int dy = -pc.radius; dy <= pc.radius; dy += pc.stepSize) {
         int ny = y + dy;
@@ -61,25 +96,25 @@ void main() {
             if (dx == 0 && dy == 0) continue;
             int nx = clamp(x + dx, 0, pc.width - 1);
             vec3 n = srcData[rowOff + nx].xyz;
-            float dY = n.x - cy;
-            float dU = n.y - cu;
-            float dV = n.z - cv;
-            float dC2 = dU * dU + dV * dV;
+            mediump float dY = n.x - cy;
+            mediump float dU = n.y - cu;
+            mediump float dV = n.z - cv;
+            mediump float dC2 = dU * dU + dV * dV;
 
-            float wC = exp(-(dY * dY * 2.2 + dC2 * 3.0) * pc.invChromaSigma2);
+            mediump float wC = exp(-(dY * dY * 2.2 + dC2 * 3.0) * pc.invChromaSigma2);
             wCSum += wC;
             uSum += n.y * wC;
             vSum += n.z * wC;
 
             if (pc.doLuma != 0) {
-                float spatial = exp(-float(dx * dx + dy * dy) * spatialCoeff);
-                float wY = spatial * exp(-(dY * dY * 1.15 + dC2 * 0.8) * invLuma2);
+                mediump float spatial = exp(-float(dx * dx + dy * dy) * spatialCoeff);
+                mediump float wY = spatial * exp(-(dY * dY * 1.15 + dC2 * 0.8) * invLuma2);
                 wYSum += wY;
                 ySum += n.x * wY;
             }
         }
     }
 
-    float outY = (pc.doLuma != 0) ? (ySum / wYSum) : cy;
+    mediump float outY = (pc.doLuma != 0) ? (ySum / wYSum) : cy;
     dstData[idx] = vec4(outY, uSum / wCSum, vSum / wCSum, center.w);
 }

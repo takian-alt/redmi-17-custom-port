@@ -1036,7 +1036,8 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     params.chromaDenoisePasses,
                     params.chromaDenoiseSigma,
                     params.lumaDenoiseStrength,
-                    params.atrousLumaScale);
+                    params.atrousLumaScale,
+                    params.shadowChromaSigma);
                 if (gpuDone) {
                     anyVulkanUsed.store(true, std::memory_order_relaxed);
                 }
@@ -1121,11 +1122,9 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 }
             }
 
-            // 2b. Front-camera aggressive wide-radius chroma-only (Cb/Cr) speckle cleanup.
-            //     Eliminates green/magenta chroma blotches on dark hair, jackets, and headboards
-            //     WITHOUT touching fine luminance (Y) edges. Runs after both Vulkan and CPU paths
-            //     so parity is guaranteed without modifying precompiled SPIR-V shaders.
-            if (params.shadowChromaSigma > 0.001f) {
+            // 2b. Front-camera / Night aggressive wide-radius chroma-only (Cb/Cr) speckle cleanup.
+            //     Fused directly into Vulkan compute when gpuDone == true; runs on CPU only on fallback!
+            if (!gpuDone && params.shadowChromaSigma > 0.001f) {
                 for (int sPass = 0; sPass < 2; ++sPass) {
                     const int32_t step = (sPass == 0) ? 2 : 3;
                     const int32_t radius = step * 2;

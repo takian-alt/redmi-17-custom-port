@@ -33,7 +33,8 @@ public:
                       int32_t chromaPasses,
                       float chromaSigma,
                       float lumaStrength,
-                      float atrousLumaScale = 0.95f);
+                      float atrousLumaScale = 0.95f,
+                      float shadowChromaSigma = 0.f);
 
     // Frees transient ping-pong buffers between captures while keeping the VkDevice warm.
     void releaseTransientBuffers();
