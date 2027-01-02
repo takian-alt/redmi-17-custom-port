@@ -503,6 +503,7 @@ object BurstSpoolQueue {
                 )
             }
             if (saved != null) {
+                runCatching { job.dir.deleteRecursively() }
                 val dngNote = if (saved.dngUri != null) " + DNG" else ""
                 val gpuNote = if (saved.stats.usedVulkanGpu) " • GPU" else ""
                 _state.update {
@@ -514,17 +515,21 @@ object BurstSpoolQueue {
                     )
                 }
             } else {
-                _state.update { it.copy(lastError = "Failed to process burst.") }
+                Log.w(TAG, "Job ${job.id} did not save; keeping spool on disk (attempt ${trackedJob.attempts}/$MAX_JOB_ATTEMPTS)")
+                _state.update { it.copy(lastError = "Failed to save burst — will retry on next launch.") }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Background HDR+ job ${job.id} failed", t)
+            Log.e(TAG, "Background HDR+ job ${job.id} failed (attempt ${trackedJob.attempts}/$MAX_JOB_ATTEMPTS)", t)
             if (handle != 0L) {
                 NativeIspBridge.abortBurst(handle)
                 handle = 0L
             }
             _state.update { it.copy(lastError = "Background processing failed: ${t.message}") }
         } finally {
-            runCatching { job.dir.deleteRecursively() }
+            if (trackedJob.attempts >= MAX_JOB_ATTEMPTS && job.dir.exists()) {
+                Log.w(TAG, "Deleting exhausted spool ${job.id} after $MAX_JOB_ATTEMPTS failed attempts")
+                runCatching { job.dir.deleteRecursively() }
+            }
         }
     }
 
