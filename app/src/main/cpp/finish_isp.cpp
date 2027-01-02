@@ -181,17 +181,43 @@ inline void clampSkyCyanDrift(float& r, float& g, float& b, float luma) {
     }
 }
 
-// Smooth perceptual YCbCr skin-tone detector calibrated across diverse skin tones
-// (South Asian, fair, olive, and deep tones). Returns [0, 1].
+// Exact perceptual OkLab conversion from sRGB [0,1] for uniform skin-tone & hue masking across all complexions.
+inline void srgbToOklab(float r, float g, float b, float& L, float& a, float& bLab) {
+    auto toLin = [](float c) -> float {
+        c = clamp01(c);
+        return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    const float rl = toLin(r), gl = toLin(g), bl = toLin(b);
+    const float l = 0.4122214708f * rl + 0.5363325363f * gl + 0.0514459929f * bl;
+    const float m = 0.2119034982f * rl + 0.6806995451f * gl + 0.1073969566f * bl;
+    const float s = 0.0883024619f * rl + 0.2817188376f * gl + 0.6299787005f * bl;
+    const float l_ = std::cbrt(std::max(0.f, l));
+    const float m_ = std::cbrt(std::max(0.f, m));
+    const float s_ = std::cbrt(std::max(0.f, s));
+    L    = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+    a    = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+    bLab = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+}
+
+// Smooth complexion-inclusive OkLab skin-tone detector calibrated across Monk Skin Tones 1-10
+// (fair, olive, South Asian, and deep skin in indoor shade). Returns [0, 1].
 inline float estimateSkinMask(float yS, float uS, float vS) {
-    const float uCenter = -0.068f;
-    const float vCenter =  0.088f;
-    const float du = (uS - uCenter) / 0.065f;
-    const float dv = (vS - vCenter) / 0.072f;
-    const float chromaDist2 = du * du + dv * dv;
-    if (chromaDist2 >= 2.2f) return 0.f;
-    const float chromaWeight = std::exp(-chromaDist2 * 1.15f);
-    const float lumaWeight = clamp01((yS - 0.18f) / 0.12f) * clamp01((0.90f - yS) / 0.14f);
+    // Fast pre-reject in YCbCr before OkLab cube roots.
+    if (uS > 0.02f || vS < 0.01f || yS < 0.06f || yS > 0.96f) return 0.f;
+    float r = 0.f, g = 0.f, b = 0.f;
+    yuvToRgb(yS, uS, vS, r, g, b);
+    float L = 0.f, a = 0.f, bLab = 0.f;
+    srgbToOklab(r, g, b, L, a, bLab);
+    const float chroma = std::sqrt(a * a + bLab * bLab);
+    if (chroma < 0.025f || chroma > 0.24f) return 0.f;
+    const float hue = std::atan2(bLab, a); // radians: skin sits ~0.40..1.05 (~23..60 deg)
+    const float hueDist = (hue - 0.72f) / 0.34f;
+    const float chromaDist = (chroma - 0.095f) / 0.085f;
+    const float d2 = hueDist * hueDist * 1.15f + chromaDist * chromaDist * 0.75f;
+    if (d2 >= 2.6f) return 0.f;
+    const float chromaWeight = std::exp(-d2);
+    // Extended shadow ramp protects deep skin tones in indoor shade down to L=0.14.
+    const float lumaWeight = clamp01((L - 0.14f) / 0.14f) * clamp01((0.94f - L) / 0.12f);
     return clamp01(chromaWeight * lumaWeight);
 }
 
@@ -250,6 +276,7 @@ struct ToneStats {
     float blackAnchor = 0.f;
     float whiteScale = 1.f;
     float wbNudgeR = 1.f;
+    float wbNudgeG = 1.f;
     float wbNudgeB = 1.f;
     std::vector<float> gainMap;
 };
@@ -357,7 +384,7 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         } else if (isNight) {
             ts.blackAnchor = std::min(excess * 0.96f, 0.095f);
         } else {
-            // Rear camera HDR+: keep proven black-point behavior intact (DO NOT REGRESS).
+            // Rear camera HDR+: keep proven black-point anchor intact (DO NOT REGRESS backlit rooms!).
             ts.blackAnchor = std::min(excess * 0.88f, 0.085f);
         }
         ts.whiteScale = 1.f / std::max(0.45f, 1.f - ts.blackAnchor);
@@ -366,14 +393,19 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             const float avgR = static_cast<float>(neutR / neutCount);
             const float avgG = static_cast<float>(neutG / neutCount);
             const float avgB = static_cast<float>(neutB / neutCount);
-            // Mixed-lighting AWB guard: dampen extreme AWB swings when a face is detected so
-            // cool windows don't turn skin blue and warm lamps don't turn skin orange.
+            // Mixed-lighting AWB guard + bounded off-Planckian Duv green/magenta tint neutralizer.
             const float awbGain = meta.hasFace ? 0.42f : 0.72f;
             const float maxSwing = meta.hasFace ? 0.07f : 0.12f;
             const float rawNudgeR = std::clamp(avgG / std::max(1e-4f, avgR), 0.85f, 1.18f);
             const float rawNudgeB = std::clamp(avgG / std::max(1e-4f, avgB), 0.85f, 1.18f);
             ts.wbNudgeR = std::clamp(1.f + (rawNudgeR - 1.f) * awbGain, 1.f - maxSwing, 1.f + maxSwing);
             ts.wbNudgeB = std::clamp(1.f + (rawNudgeB - 1.f) * awbGain, 1.f - maxSwing, 1.f + maxSwing);
+
+            const float avgRB = 0.5f * (avgR * ts.wbNudgeR + avgB * ts.wbNudgeB);
+            const float rawDuvG = std::clamp(avgRB / std::max(1e-4f, avgG), 0.92f, 1.08f);
+            const float duvStrength = meta.hasFace ? 0.30f : 0.45f;
+            const float duvMax = meta.hasFace ? 0.030f : 0.045f;
+            ts.wbNudgeG = std::clamp(1.f + (rawDuvG - 1.f) * duvStrength, 1.f - duvMax, 1.f + duvMax);
         }
     }
 
@@ -397,9 +429,15 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         baseGain = 1.05f;
     }
 
-    // Edge-preserving Guided Filter base layer (zero haloing across dark doorways & bright windows).
-    std::vector<float> baseLog;
-    fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 5, 0.25f, baseLog);
+    // Multi-scale edge-preserving Guided Filter LTM (coarse macro-exposure + fine edge-stop):
+    // lifts shaded foregrounds (courtyards) without crushing midtones or washing out projector text!
+    std::vector<float> baseFine, baseCoarse;
+    fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 3, 0.14f, baseFine);
+    fastGuidedFilterLogLuma(logLuma, ts.gw, ts.gh, 8, 0.35f, baseCoarse);
+    std::vector<float> baseLog(n);
+    for (size_t i = 0; i < n; ++i) {
+        baseLog[i] = 0.55f * baseFine[i] + 0.45f * baseCoarse[i];
+    }
 
     ts.gainMap.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -407,10 +445,10 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         const float expY = localY * baseGain;
 
         const float shadowLift = meta.autoLighting ? params.shadowLiftStrength : 0.f;
-        const float shadowMask = clamp01((0.36f - expY) / 0.28f) * clamp01((localY - 0.006f) / 0.036f);
+        const float shadowMask = clamp01((0.38f - expY) / 0.30f) * clamp01((localY - 0.005f) / 0.032f);
         const float lift = 1.f + shadowLift * shadowMask;
 
-        // Compress ONLY bright window regions locally while keeping the room bright and lively.
+        // Compress ONLY bright window/sky regions locally while keeping indoor rooms & shaded grounds bright.
         const float hiComp = (expY > params.highlightKnee)
             ? (1.f / (1.f + (expY - params.highlightKnee) * 0.65f))
             : 1.f;
@@ -418,15 +456,17 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         ts.gainMap[i] = std::clamp(baseGain * lift * hiComp, 0.45f, maxGain);
     }
 
-    // Light final blend prevents any quantization banding in smooth walls/skies.
+    // Minimal r=1 blend avoids quantization banding without softening projector/edge transitions.
     std::vector<float> tmp, smoothed;
-    boxMeanGrid(ts.gainMap, ts.gw, ts.gh, 2, tmp, smoothed);
-    ts.gainMap.swap(smoothed);
+    boxMeanGrid(ts.gainMap, ts.gw, ts.gh, 1, tmp, smoothed);
+    for (size_t i = 0; i < n; ++i) {
+        ts.gainMap[i] = 0.55f * ts.gainMap[i] + 0.45f * smoothed[i];
+    }
 
-    // Front-camera face-protected backlit exposure:
-    // Apply a softly feathered elliptical midtone lift (+0.1 to +0.2 EV) on the detected face
-    // when background luminance significantly exceeds face luminance.
-    if (meta.isFront && meta.hasFace) {
+    // Edge-aware backlit face lift (BOTH front & rear lenses):
+    // Modulates the elliptical feather by log-luminance similarity against the face's baseLog
+    // so lift stops cleanly at hair/cheek/sky boundaries (eliminates bright oval sky halos!).
+    if (meta.hasFace) {
         const float fx0 = std::clamp(meta.faceRect[0], 0.f, 1.f);
         const float fy0 = std::clamp(meta.faceRect[1], 0.f, 1.f);
         const float fx1 = std::clamp(meta.faceRect[2], 0.f, 1.f);
@@ -436,7 +476,7 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         const float frx = 0.5f * (fx1 - fx0);
         const float fry = 0.5f * (fy1 - fy0);
         if (frx > 0.03f && fry > 0.03f) {
-            double faceSum = 0.0, bgSum = 0.0;
+            double faceSum = 0.0, faceLogSum = 0.0, bgSum = 0.0;
             int64_t faceCnt = 0, bgCnt = 0;
             for (int32_t gy = 0; gy < ts.gh; ++gy) {
                 const float ny = static_cast<float>(gy) / static_cast<float>(std::max(1, ts.gh - 1));
@@ -445,9 +485,11 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                     const float dx = (nx - fcx) / frx;
                     const float dy = (ny - fcy) / fry;
                     const float d2 = dx * dx + dy * dy;
-                    const float yVal = luma[static_cast<size_t>(gy) * ts.gw + gx];
+                    const size_t idx = static_cast<size_t>(gy) * ts.gw + gx;
+                    const float yVal = luma[idx];
                     if (d2 <= 1.0f) {
                         faceSum += yVal;
+                        faceLogSum += baseLog[idx];
                         ++faceCnt;
                     } else if (d2 > 2.25f) {
                         bgSum += yVal;
@@ -457,15 +499,16 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
             }
             if (faceCnt > 4 && bgCnt > 16) {
                 const float faceMean = static_cast<float>(faceSum / faceCnt);
+                const float faceLogMean = static_cast<float>(faceLogSum / faceCnt);
                 const float bgMean = static_cast<float>(bgSum / bgCnt);
                 const float ratio = bgMean / std::max(0.01f, faceMean);
                 const bool isLowLightFace = (meta.iso >= 350);
                 if (ratio > 1.35f || isLowLightFace) {
-                    // Scale smoothly between +0.10..+0.20 EV for backlit scenes, and up to +0.35 EV
-                    // when scene ISO indicates dim late-afternoon / indoor light.
                     const float tBacklit = clamp01((ratio - 1.35f) / 1.40f);
                     const float tLowLight = clamp01((static_cast<float>(meta.iso) - 350.f) / 850.f);
-                    const float faceEv = 0.10f + 0.10f * tBacklit + 0.15f * tLowLight;
+                    const float faceEv = (meta.isFront ? 0.10f : 0.08f) +
+                                         0.10f * tBacklit +
+                                         (meta.isFront ? 0.15f : 0.10f) * tLowLight;
                     const float faceMul = std::pow(2.f, faceEv);
                     for (int32_t gy = 0; gy < ts.gh; ++gy) {
                         const float ny = static_cast<float>(gy) / static_cast<float>(std::max(1, ts.gh - 1));
@@ -475,9 +518,13 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
                             const float dy = (ny - fcy) / (fry * 1.45f);
                             const float r = std::sqrt(dx * dx + dy * dy);
                             if (r < 1.0f) {
-                                // Smooth cosine feather from center to 1.45x face radius.
-                                const float w = 0.5f * (1.f + std::cos(r * 3.14159265f));
                                 const size_t idx = static_cast<size_t>(gy) * ts.gw + gx;
+                                const float geomW = 0.5f * (1.f + std::cos(r * 3.14159265f));
+                                const float dLog = baseLog[idx] - faceLogMean;
+                                // Edge-aware gate stops lift sharply at bright sky/window edges!
+                                const float edgeGate = fastExpNeg(dLog * dLog * 1.45f);
+                                const float skyVeto = 1.f - smoothstep(faceMean * 1.75f, faceMean * 2.55f, luma[idx]);
+                                const float w = geomW * edgeGate * skyVeto;
                                 ts.gainMap[idx] = std::clamp(ts.gainMap[idx] * (1.f + (faceMul - 1.f) * w), 0.45f, maxGain);
                             }
                         }
@@ -519,6 +566,13 @@ inline float applyRichContrastCurve(float srgbVal, float strength) {
     const float s = v * v * (3.f - 2.f * v);
     const float blend = std::clamp((strength - 1.0f) * 1.25f, 0.f, 0.78f);
     return clamp01(v + (s - v) * blend);
+}
+
+inline float applyRichContrastDeriv(float srgbVal, float strength) {
+    const float v = clamp01(srgbVal);
+    const float ds = 6.f * v * (1.f - v);
+    const float blend = std::clamp((strength - 1.0f) * 1.25f, 0.f, 0.78f);
+    return std::max(0.25f, 1.f + (ds - 1.f) * blend);
 }
 
 VulkanYuvBackend& sharedVulkanBackend() {
@@ -630,6 +684,29 @@ bool runFinishIsp(const uint16_t* mergedBayer,
             return greenStrip[static_cast<size_t>(py) * w + std::clamp(x, 0, w - 1)];
         };
 
+        auto gauss3H = [&](const float* src, float* dst, int32_t bufH) {
+            for (int32_t ly = 0; ly < bufH; ++ly) {
+                const float* sr = src + static_cast<size_t>(ly) * w;
+                float* dr = dst + static_cast<size_t>(ly) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    const float l = sr[std::max(0, x - 1)];
+                    const float c = sr[x];
+                    const float r = sr[std::min(w - 1, x + 1)];
+                    dr[x] = 0.25f * l + 0.50f * c + 0.25f * r;
+                }
+            }
+        };
+        auto gauss3V = [&](const float* src, float* dst, int32_t bufH) {
+            for (int32_t ly = 0; ly < bufH; ++ly) {
+                const float* ru = src + static_cast<size_t>(std::max(0, ly - 1)) * w;
+                const float* rc = src + static_cast<size_t>(ly) * w;
+                const float* rd = src + static_cast<size_t>(std::min(bufH - 1, ly + 1)) * w;
+                float* dr = dst + static_cast<size_t>(ly) * w;
+                for (int32_t x = 0; x < w; ++x) {
+                    dr[x] = 0.25f * ru[x] + 0.50f * rc[x] + 0.25f * rd[x];
+                }
+            }
+        };
         auto boxBlurH = [&](const float* src, float* dst, int32_t r, int32_t bufH) {
             const float inv = 1.f / static_cast<float>(2 * r + 1);
             for (int32_t ly = 0; ly < bufH; ++ly) {
@@ -827,12 +904,27 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     }
 
                     const float rLinRaw = (meta.ccm[0] * rCam + meta.ccm[1] * gCam + meta.ccm[2] * bCam) * ts.wbNudgeR;
-                    const float gLinRaw = (meta.ccm[3] * rCam + meta.ccm[4] * gCam + meta.ccm[5] * bCam);
+                    const float gLinRaw = (meta.ccm[3] * rCam + meta.ccm[4] * gCam + meta.ccm[5] * bCam) * ts.wbNudgeG;
                     const float bLinRaw = (meta.ccm[6] * rCam + meta.ccm[7] * gCam + meta.ccm[8] * bCam) * ts.wbNudgeB;
 
-                    const float rLin = std::max(0.f, (rLinRaw - ts.blackAnchor) * ts.whiteScale);
-                    const float gLin = std::max(0.f, (gLinRaw - ts.blackAnchor) * ts.whiteScale);
-                    const float bLin = std::max(0.f, (bLinRaw - ts.blackAnchor) * ts.whiteScale);
+                    float rLin = std::max(0.f, (rLinRaw - ts.blackAnchor) * ts.whiteScale);
+                    float gLin = std::max(0.f, (gLinRaw - ts.blackAnchor) * ts.whiteScale);
+                    float bLin = std::max(0.f, (bLinRaw - ts.blackAnchor) * ts.whiteScale);
+
+                    // Backlit purple/violet lateral-CA fringe guard strictly adjacent to saturated highlights.
+                    if (meta.highlightGuard && rLin > gLin * 1.18f && bLin > gLin * 1.12f) {
+                        const float nbMax = std::max({
+                            wbAt(py, xm1), wbAt(py, xp1),
+                            wbAt(py - 1, x), wbAt(py + 1, x),
+                            wbAt(py, x)
+                        });
+                        if (nbMax > 0.90f) {
+                            const float pfW = smoothstep(0.90f, 1.00f, nbMax) * 0.72f;
+                            const float gRef = std::max(gLin, 0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin);
+                            rLin += (gRef - rLin) * pfW;
+                            bLin += (gRef - bLin) * pfW;
+                        }
+                    }
 
                     const float localGain = sampleBilinear(ts.gainMap, ts.gw, ts.gh, static_cast<float>(x) * scaleGx, fgy);
                     float hdrBoost = 1.0f;
@@ -894,8 +986,10 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float lscG = sampleLscGain(meta.lsc, x, gy, w, h, 1);
                     const float lscB = sampleLscGain(meta.lsc, x, gy, w, h, 3);
                     const float lscEff = 0.55f * lscG + 0.45f * std::max({lscR, lscG, lscB});
+                    const float ySdrG = linearToSrgb(ySdrEst);
                     const float stdLin = std::sqrt(std::max(oLumaLin, sLumaLin * yLinEst + oLumaLin)) * mergedNoiseFactor;
-                    const float sigmaSrgb = stdLin * localGain * lscEff * linearToSrgbDeriv(ySdrEst) * 1.15f;
+                    const float sigmaSrgb = stdLin * localGain * lscEff * linearToSrgbDeriv(ySdrEst) *
+                                            applyRichContrastDeriv(ySdrG, params.contrastStrength) * 1.15f;
                     rowSig[x] = std::clamp(sigmaSrgb, 0.004f, 0.16f);
 
                     float r = applyRichContrastCurve(linearToSrgb(rSdr), params.contrastStrength);
@@ -1123,9 +1217,9 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 }
             }
 
-            // 4. 2-band perceptual luminance enhancement (clarity + fine sharpen).
-            boxBlurH(lumaStrip.data(), scratch.data(), 1, bufH);
-            boxBlurV(scratch.data(), smallBlur.data(), 1, bufH);
+            // 4. 2-band perceptual luminance enhancement (clarity + 3x3 Gaussian fine sharpen with noise coring).
+            gauss3H(lumaStrip.data(), scratch.data(), bufH);
+            gauss3V(scratch.data(), smallBlur.data(), bufH);
             boxBlurH(lumaStrip.data(), scratch.data(), 4, bufH);
             boxBlurV(scratch.data(), largeBlur.data(), 4, bufH);
 
@@ -1136,6 +1230,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                 const float* origY = lumaStrip.data() + static_cast<size_t>(ly) * w;
                 const float* blurS = smallBlur.data() + static_cast<size_t>(ly) * w;
                 const float* blurL = largeBlur.data() + static_cast<size_t>(ly) * w;
+                const float* sigRow = sigmaYStrip.data() + static_cast<size_t>(ly) * w;
                 uint8_t* out = outRgbInterleaved + static_cast<size_t>(y) * w * 3;
 
                 for (int32_t x = 0; x < w; ++x) {
@@ -1147,6 +1242,10 @@ bool runFinishIsp(const uint16_t* mergedBayer,
                     const float fine = std::clamp(y0 - blurS[x], -params.sharpenHaloClamp, params.sharpenHaloClamp);
                     const float mid = std::clamp(y0 - blurL[x], -0.14f, 0.14f);
                     const float shadowGate = clamp01((y0 - 0.03f) / 0.12f);
+                    // Noise coring prevents re-sharpening high-ISO flat wall/sky grain while keeping real edges crisp.
+                    const float coreGate = (meta.iso >= 400)
+                        ? smoothstep(sigRow[x] * 0.55f, sigRow[x] * 1.65f, std::abs(fine))
+                        : 1.f;
 
                     const float edgeBypass = clamp01((std::abs(fine) - 0.035f) / 0.045f);
                     const float skinSoft = 1.f - skinMask * (1.f - edgeBypass) * (1.f - params.skinSharpenFactor);
@@ -1166,7 +1265,7 @@ bool runFinishIsp(const uint16_t* mergedBayer,
 
                     const float yEnh = clamp01(
                         y0 + mid * params.clarityStrength * claritySoft * (meta.isFront ? edgeMask : 1.f) +
-                        fine * params.sharpenStrength * frontEdgeCrisp * skinSoft * edgeMask * (0.45f + 0.55f * shadowGate));
+                        fine * params.sharpenStrength * frontEdgeCrisp * skinSoft * edgeMask * coreGate * (0.45f + 0.55f * shadowGate));
 
                     float r = 0.f, g = 0.f, b = 0.f;
                     yuvToRgb(yEnh, uS, vS, r, g, b);
