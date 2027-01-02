@@ -195,7 +195,10 @@ class AutoSceneController {
         }
         val isSubjectMoving = AutoSceneFlags.ENABLE_SUBJECT_MOTION_VETO &&
             computeSubjectMoving(nowMs) && (previewIso < 600)
-        val isLowLight = (previewIso >= 600 || previewExpNs >= 25_000_000L)
+        val clipPctSafe = if (histogram != null) sanitize(histogram.clippedPct, 0f, 100f, 0f) else 0f
+        // Gate Auto-Night strictly on true low light so lit indoor rooms with bright walls/screens
+        // (clipPct >= 5.0% or ISO < 1200) never get hijacked into 80ms slow shutter.
+        val isLowLight = (previewIso >= 1200 && clipPctSafe < 5.0f)
         val burstFrameDelta = if (AutoSceneFlags.ENABLE_GYRO_STABILITY && isSteady && isLowLight && !isSubjectMoving && !isManualNight) 2 else 0
         // Snap auto-night shutter strictly to 10ms multiples (50 Hz safe); veto when subjects/pets move!
         val autoNightShutterMs = if (AutoSceneFlags.ENABLE_GYRO_STABILITY &&

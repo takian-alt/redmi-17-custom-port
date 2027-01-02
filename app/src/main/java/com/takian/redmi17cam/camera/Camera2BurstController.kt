@@ -1217,6 +1217,8 @@ class Camera2BurstController(
         }
 
         // Auto-Night steady-hand 50 Hz-safe shutter (60ms front / 80ms rear) routed through HAL clamp check.
+        // Uses exposure-preserving EV math (NEVER blind *1.8 boost!) and honors both baseBiasEv and highlightEvBias
+        // so longer shutter cleanly lowers ISO instead of blowing out indoor walls and clocks.
         if (isBurst && targetMode == CaptureMode.HDR_PLUS && currentEvIndex == 0 && !flashRequested &&
             activeAutoPlan.autoNightShutterMs > 0 && !(profile.isFront && frontManualHalClamped)
         ) {
@@ -1226,9 +1228,17 @@ class Camera2BurstController(
             val prevExp = prevResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val prevIso = prevResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             if (expRange != null && isoRange != null && prevExp > 0L && prevIso > 0) {
+                val baseBiasEv = computeHdrBaseBiasEv(
+                    isFront = profile.isFront,
+                    prevIso = prevIso,
+                    prevExpNs = prevExp,
+                    frontManualHalClamped = frontManualHalClamped,
+                )
+                val totalEv = (baseBiasEv + activeAutoPlan.highlightEvBias).coerceIn(-2.0f, 2.0f)
+                val evScale = Math.pow(2.0, totalEv.toDouble())
                 val targetExp = (activeAutoPlan.autoNightShutterMs.toLong() * 1_000_000L)
                     .coerceIn(expRange.lower, expRange.upper)
-                val targetIso = ((prevExp.toDouble() * 1.8 * prevIso.toDouble()) / targetExp.toDouble())
+                val targetIso = ((prevExp.toDouble() * prevIso.toDouble() * evScale) / targetExp.toDouble())
                     .roundToInt()
                     .coerceIn(isoRange.lower, minOf(isoRange.upper, if (profile.isFront) 4800 else 4000))
                 if (profile.isFront) {
@@ -1269,7 +1279,13 @@ class Camera2BurstController(
                 val maxShutterNs = if (steadyAllowed) 60_000_000L else 20_000_000L // 10ms multiples for 50 Hz
                 val maxIso = 4800
                 val boostMul = 1.0 + 1.25 * dimT.toDouble() // smooth ramp 1.0x -> 2.25x (~+1.17 EV max)
-                val targetTotal = prevExp.toDouble() * boostMul * prevIso.toDouble()
+                // Always honor AutoScene highlight EV guard (when clipPct > 1.5%) on front manual path too.
+                val highlightScale = if (activeAutoPlan.highlightEvBias < 0f) {
+                    Math.pow(2.0, activeAutoPlan.highlightEvBias.toDouble())
+                } else {
+                    1.0
+                }
+                val targetTotal = prevExp.toDouble() * boostMul * highlightScale * prevIso.toDouble()
                 val rawTargetExp = (prevExp.toDouble() * boostMul).toLong()
                     .coerceIn(expRange.lower, minOf(expRange.upper, maxShutterNs))
                 // Snap shutter >= 20ms down to nearest 10ms multiple for 50 Hz LED/fluorescent anti-banding.
@@ -1305,17 +1321,13 @@ class Camera2BurstController(
             val prev = latestPreviewResult
             val prevIso = prev?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 200
             val prevExpNs = prev?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_666_667L
-            val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
-            val isDimFront = profile.isFront && (prevIso >= 250 || prevExpNs >= 16_000_000L)
             val step = profile.aeCompStep.toFloat().coerceAtLeast(1f / 6f)
-            val baseBiasEv = when {
-                profile.isFront && isBrightDaylight -> -0.5f
-                profile.isFront && frontManualHalClamped && isDimFront -> 1.67f // HAL clamp fallback: +1.67 EV
-                isDimFront -> 0.67f
-                profile.isFront -> 0.25f
-                isBrightDaylight -> -1.0f
-                else -> -0.33f
-            }
+            val baseBiasEv = computeHdrBaseBiasEv(
+                isFront = profile.isFront,
+                prevIso = prevIso,
+                prevExpNs = prevExpNs,
+                frontManualHalClamped = frontManualHalClamped,
+            )
             val autoEvDelta = if (currentEvIndex == 0) activeAutoPlan.highlightEvBias else 0f
             val biasEv = (baseBiasEv + autoEvDelta).coerceIn(-2.0f, 2.0f)
             evIdx += (biasEv / step).roundToInt()
@@ -1431,5 +1443,23 @@ class Camera2BurstController(
         private const val FLASH_PRECAPTURE_GRACE_MS = 250L
         private const val FLASH_PRECAPTURE_TIMEOUT_MS = 950L
         private const val TAP_FOCUS_RESET_MS = 4500L
+
+        fun computeHdrBaseBiasEv(
+            isFront: Boolean,
+            prevIso: Int,
+            prevExpNs: Long,
+            frontManualHalClamped: Boolean,
+        ): Float {
+            val isBrightDaylight = (prevIso < 250 && prevExpNs < 8_333_333L)
+            val isDimFront = isFront && (prevIso >= 250 || prevExpNs >= 16_000_000L)
+            return when {
+                isFront && isBrightDaylight -> -0.5f
+                isFront && frontManualHalClamped && isDimFront -> 1.67f // HAL clamp fallback: +1.67 EV
+                isDimFront -> 0.67f
+                isFront -> 0.25f
+                isBrightDaylight -> -1.0f
+                else -> -0.33f
+            }
+        }
     }
 }
