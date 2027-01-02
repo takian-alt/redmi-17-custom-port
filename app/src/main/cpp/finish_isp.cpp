@@ -346,16 +346,14 @@ ToneStats buildToneStatsAndGainMap(const uint16_t* bayer,
         // in NIGHT mode pins bottom ~2.5% cleanly toward deep neutral black/navy).
         const float excess = std::max(0.f, pBlack - params.blackFloorTarget);
         if (meta.isFront) {
-            if (meta.dehazeBlackShift > 1e-5f) {
-                // External AutoSceneController dehaze overrides built-in anchor (NO double-dehaze!).
-                ts.blackAnchor = std::clamp(meta.dehazeBlackShift, 0.f, 0.025f);
-            } else {
-                // Adaptive veiling-glare dehaze proportional to background highlight brightness.
-                const float backlightRatio = clamp01((pWhite - pBlack - 0.35f) / 0.50f);
-                const float anchorStrength = 0.92f + 0.06f * backlightRatio;
-                const float maxAnchor = 0.11f + 0.05f * backlightRatio;
-                ts.blackAnchor = std::min(excess * anchorStrength, maxAnchor);
-            }
+            // Always compute linear-domain adaptive veiling-glare anchor so a tiny non-zero
+            // AutoSceneController dehazeBlackShift (0.004-0.006) never disables glare removal!
+            const float backlightRatio = clamp01((pWhite - pBlack - 0.35f) / 0.50f);
+            const float anchorStrength = 0.92f + 0.06f * backlightRatio;
+            const float maxAnchor = 0.11f + 0.05f * backlightRatio;
+            const float builtInAnchor = std::min(excess * anchorStrength, maxAnchor);
+            const float autoFloor = std::clamp(meta.dehazeBlackShift, 0.f, 0.025f);
+            ts.blackAnchor = std::max(builtInAnchor, autoFloor);
         } else if (isNight) {
             ts.blackAnchor = std::min(excess * 0.96f, 0.095f);
         } else {
