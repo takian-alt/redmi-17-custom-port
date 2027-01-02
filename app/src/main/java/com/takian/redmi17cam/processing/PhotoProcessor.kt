@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.takian.redmi17cam.BuildConfig
 import com.takian.redmi17cam.camera.CameraDeviceProfile
 import com.takian.redmi17cam.camera.CaptureMode
 import com.takian.redmi17cam.camera.ColorProfile
@@ -25,6 +26,8 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
 import kotlin.math.pow
 
 data class SavedPhotoResult(
@@ -244,9 +247,24 @@ class PhotoProcessor(private val context: Context) {
             }
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
+                val now = Date()
+                val exifDate = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(now)
+                val subSec = SimpleDateFormat("SSS", Locale.US).format(now)
+                val offsetMs = TimeZone.getDefault().getOffset(now.time)
+                val sign = if (offsetMs >= 0) "+" else "-"
+                val totalMin = abs(offsetMs) / 60_000
+                val offsetStr = "%s%02d:%02d".format(Locale.US, sign, totalMin / 60, totalMin % 60)
+
                 exif.setAttribute(ExifInterface.TAG_MAKE, "Redmi")
                 exif.setAttribute(ExifInterface.TAG_MODEL, "Redmi 17")
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Redmi17Cam v0.5.0 HDR+ (${mode.label}/${profile.label})")
+                exif.setAttribute(
+                    ExifInterface.TAG_SOFTWARE,
+                    "Redmi17Cam v${BuildConfig.VERSION_NAME} ${mode.label} (${profile.label})"
+                )
+                exif.setAttribute(ExifInterface.TAG_DATETIME, exifDate)
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, exifDate)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subSec)
+                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offsetStr)
                 exif.setAttribute(ExifInterface.TAG_F_NUMBER, "%.2f".format(Locale.US, meta.apertureFNumber))
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(meta.focalLengthMm * 100).toInt()}/100")
                 exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta.iso.toString())
